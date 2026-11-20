@@ -596,6 +596,25 @@ def catalog_check(catalog_path: str, servers: str | None, config: str | None) ->
     click.echo(f"{catalog_path} matches what its servers advertise.")
 
 
+@catalog.command("pin")
+@click.argument("pem_file", type=click.Path(exists=True, dir_okay=False))
+def catalog_pin(pem_file: str) -> None:
+    """Print the TLS pins of a PEM certificate, certificate request or public key.
+
+    Use it for next_tls_fingerprints before a key rotation: a CSR or public key
+    of the next key is enough for its key-pinned pin.
+    """
+    from cmcp_runtime.catalog.generate import CatalogGenerationError, pins_from_pem
+
+    try:
+        with open(pem_file, "rb") as handle:
+            pins = pins_from_pem(handle.read())
+    except (CatalogGenerationError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    for mode, pin in pins.items():
+        click.echo(f"{mode + ':':13} {pin}")
+
+
 @main.group()
 def key() -> None:
     """Manage the sealed TRACE signing key (attestation.seal_signing_key, TPM tier)."""

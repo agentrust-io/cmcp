@@ -15,7 +15,9 @@ A servers file::
     servers:
       - name: Weather                       # display name
         url: https://weather.example.com/mcp
+        rotation_mode: key-pinned           # default; or cert-pinned
         tls_fingerprint: SHA256:...         # optional: verify instead of pinning first
+        next_tls_fingerprints: [SHA256:...] # optional: backup pins for a key rotation
         spiffe_id: spiffe://example.com/weather   # optional
         compliance_domain: internal
         sensitivity_level: public
@@ -67,7 +69,8 @@ from cmcp_runtime.session.state import COMPLIANCE_DOMAINS, SENSITIVITY_ORDER
 MAX_LISTING_BYTES = 8 * 1024 * 1024
 
 _SERVER_KEYS = frozenset({
-    "name", "url", "transport", "tls_fingerprint", "spiffe_id", "command", "args",
+    "name", "url", "transport", "tls_fingerprint", "rotation_mode", "next_tls_fingerprints",
+    "spiffe_id", "command", "args",
     "measure_target", "binary_digest", "compliance_domain", "sensitivity_level",
     "requires_baa", "exclude", "tools",
 })
@@ -96,6 +99,8 @@ class ServerSpec:
     sensitivity_level: str
     requires_baa: bool
     tls_fingerprint: str | None = None
+    rotation_mode: str = "key-pinned"
+    next_tls_fingerprints: tuple[str, ...] = ()
     spiffe_id: str | None = None
     command: str | None = None
     args: tuple[str, ...] = ()
@@ -118,6 +123,10 @@ class Observed:
     tls_fingerprint: str | None = None
     binary_digest: str | None = None
     measure_target: str | None = None
+    #: The expected pin the server matched, when pins were given.
+    matched_pin: str | None = None
+    #: A key-pinned pin that turned out to be the certificate's hash.
+    legacy_pin: bool = False
 
 
 def load_servers_file(
@@ -181,6 +190,25 @@ def _server_spec(
     fingerprint = text("tls_fingerprint")
     if fingerprint is not None and not tls_pinning.FINGERPRINT_PATTERN.match(fingerprint):
         raise CatalogGenerationError(f"{where}.tls_fingerprint must be SHA256:<base64>")
+    rotation_mode = text("rotation_mode") or "key-pinned"
+    if rotation_mode not in tls_pinning.ROTATION_MODES:
+        raise CatalogGenerationError(
+            f"{where}.rotation_mode must be one of {list(tls_pinning.ROTATION_MODES)}"
+        )
+    next_pins = raw.get("next_tls_fingerprints", [])
+    if (
+        not isinstance(next_pins, list)
+        or len(next_pins) > 4
+        or len(set(next_pins)) != len(next_pins)
+        or not all(isinstance(p, str) and tls_pinning.FINGERPRINT_PATTERN.match(p) for p in next_pins)
+    ):
+        raise CatalogGenerationError(
+            f"{where}.next_tls_fingerprints must be up to 4 distinct SHA256:<base64> pins"
+        )
+    if fingerprint is not None and fingerprint in next_pins:
+        raise CatalogGenerationError(f"{where}.next_tls_fingerprints repeats tls_fingerprint")
+    if command is not None and (raw.get("rotation_mode") or next_pins or fingerprint):
+        raise CatalogGenerationError(f"{where}: a stdio server has no TLS pin")
     digest = text("binary_digest")
     if digest is not None and not (
         digest.startswith("sha256:") and len(digest) == 71
@@ -203,6 +231,7 @@ def _server_spec(
     }
     return ServerSpec(
         name=name or "", url=url, transport=transport, tls_fingerprint=fingerprint,
+        rotation_mode=rotation_mode, next_tls_fingerprints=tuple(next_pins),
         spiffe_id=spiffe, command=command, args=tuple(args),
         measure_target=text("measure_target"), binary_digest=digest,
         exclude=frozenset(exclude), overrides=overrides, **decisions,
@@ -246,18 +275,26 @@ async def _observe_http(spec: ServerSpec) -> Observed:
     assert spec.url is not None
     parts = urlsplit(spec.url)
     fingerprint: str | None = None
+    matched: str | None = None
+    legacy = False
     if parts.scheme == "https":
-        seen = await asyncio.to_thread(_peer_fingerprint, parts.hostname or "", parts.port or 443)
-        if spec.tls_fingerprint is not None and not tls_pinning.fingerprints_equal(
-            seen, spec.tls_fingerprint
-        ):
-            raise ServerIdentityMismatch(
-                f"{spec.url}: TLS certificate is {seen}, not the expected {spec.tls_fingerprint}"
-            )
+        der = await asyncio.to_thread(_peer_certificate, parts.hostname or "", parts.port or 443)
+        seen = tls_pinning.pin_of(der, spec.rotation_mode)
+        if spec.tls_fingerprint is not None:
+            expected = (spec.tls_fingerprint, *spec.next_tls_fingerprints)
+            matched = tls_pinning.matched_pin(der, expected, spec.rotation_mode)
+            if matched is None:
+                raise ServerIdentityMismatch(
+                    f"{spec.url}: the server's {_what(spec)} is {seen}, not the expected "
+                    f"{' or '.join(expected)}"
+                )
+            legacy = not tls_pinning.fingerprints_equal(matched, seen)
         fingerprint = seen
-        # List over a connection pinned to the certificate just seen, so the
-        # tools and the pin come from the same server.
-        transport: httpx.AsyncBaseTransport = tls_pinning.PinnedTransport(seen)
+        # List over a connection pinned to what was just seen, so the tools and
+        # the pin come from the same server.
+        transport: httpx.AsyncBaseTransport = tls_pinning.PinnedTransport(
+            seen, rotation_mode=spec.rotation_mode
+        )
         client = httpx.AsyncClient(transport=transport, timeout=30.0)
     else:
         client = httpx.AsyncClient(timeout=30.0)
@@ -279,12 +316,55 @@ async def _observe_http(spec: ServerSpec) -> Observed:
         raise
     except Exception as exc:  # noqa: BLE001 - reported to the operator, who runs this
         raise CatalogGenerationError(f"{spec.url}: tools/list failed: {exc}") from exc
-    return Observed(spec, tools, tls_fingerprint=fingerprint)
+    return Observed(spec, tools, tls_fingerprint=fingerprint, matched_pin=matched,
+                    legacy_pin=legacy)
 
 
-def _peer_fingerprint(host: str, port: int) -> str:
-    """The catalog fingerprint of the certificate the server presents, after
-    standard CA verification (the pin adds to PKI, it does not replace it)."""
+def pins_from_pem(data: bytes) -> dict[str, str]:
+    """The pins of a PEM certificate, public key or CSR: ``key-pinned`` always,
+    ``cert-pinned`` for a certificate. For a key a server will rotate to, a CSR
+    or public key is enough to compute its backup pin."""
+    import base64
+    import hashlib
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import (
+        Encoding,
+        PublicFormat,
+        load_pem_public_key,
+    )
+
+    def spki_pin(public_key: Any) -> str:
+        spki = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        return "SHA256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+
+    try:
+        cert = x509.load_pem_x509_certificate(data)
+    except ValueError:
+        pass
+    else:
+        der = cert.public_bytes(Encoding.DER)
+        return {"key-pinned": tls_pinning.key_fingerprint_from_der(der),
+                "cert-pinned": tls_pinning.fingerprint_from_der(der)}
+    try:
+        return {"key-pinned": spki_pin(x509.load_pem_x509_csr(data).public_key())}
+    except ValueError:
+        pass
+    try:
+        return {"key-pinned": spki_pin(load_pem_public_key(data))}
+    except (ValueError, TypeError) as exc:
+        raise CatalogGenerationError(
+            "not a PEM certificate, certificate request or public key"
+        ) from exc
+
+
+def _what(spec: ServerSpec) -> str:
+    return "key" if spec.rotation_mode == "key-pinned" else "certificate"
+
+
+def _peer_certificate(host: str, port: int) -> bytes:
+    """The certificate (DER) the server presents, after standard CA verification
+    (the pin adds to PKI, it does not replace it)."""
     context = tls_pinning.default_ssl_context()
     try:
         with (
@@ -296,7 +376,7 @@ def _peer_fingerprint(host: str, port: int) -> str:
         raise CatalogGenerationError(f"{host}:{port}: TLS connection failed: {exc}") from exc
     if not der:
         raise CatalogGenerationError(f"{host}:{port}: no peer certificate")
-    return tls_pinning.fingerprint_from_der(der)
+    return der
 
 
 async def _observe_stdio(spec: ServerSpec) -> Observed:
@@ -342,10 +422,17 @@ def _entry(observed: Observed, tool: dict[str, Any], approved_by: str, now: str)
     if spec.url is not None:
         server["url"] = spec.url
         if observed.tls_fingerprint is not None:
-            server["tls_fingerprint"] = observed.tls_fingerprint
-            # The gateway pins the certificate, so a renewal (even with the same
-            # key) is an identity change until the catalog is updated.
-            server["rotation_mode"] = "cert-pinned"
+            # The expected pin when one was given (the server may present a
+            # backup pin mid-rotation); otherwise, or in place of a legacy
+            # certificate hash under key-pinned, what it presented.
+            server["tls_fingerprint"] = (
+                observed.tls_fingerprint
+                if observed.legacy_pin or not spec.tls_fingerprint
+                else spec.tls_fingerprint
+            )
+            server["rotation_mode"] = spec.rotation_mode
+            if spec.next_tls_fingerprints:
+                server["next_tls_fingerprints"] = list(spec.next_tls_fingerprints)
         else:
             # Plain HTTP cannot be pinned; this is the catalog's "no pin" value,
             # which the gateway accepts with a warning (development only).
@@ -403,7 +490,14 @@ async def generate(
         say(f"\n{spec.name}  {spec.label}")
         if observed.tls_fingerprint is not None:
             how = "verified" if spec.tls_fingerprint else "pinned on first use"
-            say(f"  TLS certificate {observed.tls_fingerprint}  ({how})")
+            say(f"  TLS {_what(spec)} {observed.tls_fingerprint}  ({spec.rotation_mode}, {how})")
+            if observed.legacy_pin:
+                say(f"  note: {spec.tls_fingerprint} is a certificate hash; the key pin "
+                    "replaces it")
+            elif observed.matched_pin and observed.matched_pin != spec.tls_fingerprint:
+                say(f"  note: it presents a backup pin, {observed.matched_pin}")
+            for pin in spec.next_tls_fingerprints:
+                say(f"  backup pin {pin}")
         elif observed.binary_digest is not None:
             how = "verified" if spec.binary_digest else "pinned on first use"
             target = observed.measure_target or spec.command
@@ -505,7 +599,9 @@ def write_catalog(
 @dataclass
 class Difference:
     tool_name: str
-    change: str  # "changed", "withdrawn", "new", "identity", "unreachable"
+    #: "changed", "withdrawn", "new", "identity", "unreachable", "rotated" (the
+    #: server presents a backup pin) or "legacy-pin" (a key-pinned certificate hash)
+    change: str
     detail: str
 
 
@@ -533,6 +629,18 @@ async def check(
         except CatalogGenerationError as exc:
             differences.append(Difference("*", "unreachable", str(exc)))
             continue
+        if observed.legacy_pin:
+            differences.append(Difference(
+                "*", "legacy-pin",
+                f"{label}: key-pinned, but the pin is a certificate hash; regenerate with "
+                f"--replace to pin the key {observed.tls_fingerprint}",
+            ))
+        elif observed.matched_pin and observed.matched_pin != spec.tls_fingerprint:
+            differences.append(Difference(
+                "*", "rotated",
+                f"{label} now presents its backup pin {observed.matched_pin}: make it "
+                "tls_fingerprint and drop the old pin",
+            ))
         advertised = {t.get("name"): t for t in observed.tools}
         for entry in sorted(approved, key=lambda e: e["tool_name"]):
             tool = advertised.pop(entry["tool_name"], None)
@@ -560,6 +668,8 @@ def _spec_from_entry(entry: dict[str, Any]) -> ServerSpec:
         requires_baa=bool(entry.get("requires_baa", False)),
         tls_fingerprint=None if server.get("tls_fingerprint") == tls_pinning.PLACEHOLDER_FINGERPRINT
         else server.get("tls_fingerprint") or None,
+        rotation_mode=server.get("rotation_mode", "key-pinned"),
+        next_tls_fingerprints=tuple(server.get("next_tls_fingerprints", ())),
         spiffe_id=server.get("spiffe_id"),
         command=spawn.get("command"),
         args=tuple(spawn.get("args", ())),
