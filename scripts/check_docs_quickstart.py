@@ -97,7 +97,12 @@ def main():
                 wait_for_server("http://localhost:8443/health", runtime)
                 requests = [json.loads(re.search(r"-d '(.*?)'", b, re.S)[1]) for b in snippets if "curl -i -X POST" in b]
                 denied = httpx.post("http://localhost:8443/mcp", json=requests[0])
-                assert denied.status_code == 403 and "POLICY_DENY" in denied.text, denied.text
+                # The page shows the release it pins (an HTTP 403); the code since
+                # returns a tool error (HTTP 200, isError). Either is the refusal.
+                refused = denied.status_code == 403 or (
+                    denied.status_code == 200 and denied.json()["result"].get("isError") is True
+                )
+                assert refused and "POLICY_DENY" in denied.text, denied.text
                 require_free_port("http://localhost:9001")
                 upstream = subprocess.Popen([sys.executable, "mock_upstream.py"], cwd=work, env=environment, stdout=log, stderr=log)
                 processes.append(upstream)
