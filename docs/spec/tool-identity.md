@@ -153,7 +153,7 @@ When the runtime receives a tool call for `tool_name`:
 3. Open (or reuse) a connection to `server.url`.
 
 4. Verify the server's identity:
-   - If `tls_fingerprint` is set: verify the server's TLS certificate public key fingerprint matches `catalog[tool_name].server.tls_fingerprint`. For `key-pinned` mode, the fingerprint is stable across cert renewals; for `cert-pinned` mode, a new cert triggers an identity mismatch even if the key is the same.
+   - If `tls_fingerprint` is set: verify the server's TLS certificate public key fingerprint matches `catalog[tool_name].server.tls_fingerprint` or one of its `next_tls_fingerprints`. For `key-pinned` mode, the fingerprint is stable across cert renewals; for `cert-pinned` mode, a new cert triggers an identity mismatch even if the key is the same.
    - If `spiffe_id` is set: verify the server's SPIFFE SVID matches `catalog[tool_name].server.spiffe_id` via the SPIRE trust bundle.
    - If either verification that is configured fails: deny the call, log as `identity_mismatch`.
 
@@ -182,17 +182,21 @@ In all cases, the runtime denies the call and does not forward any data to the s
 Two modes are supported. The operator selects one when adding a server to the catalog by setting `server.rotation_mode`.
 
 **Mode A: Key-pinning (recommended)**
-The catalog entry stores the fingerprint of the server's current public key. The server reuses the same keypair at cert renewal (renewing only the certificate, not the key). The fingerprint does not change at renewal. No catalog update required.
+The catalog entry stores the fingerprint of the server's current public key: `"SHA256:" + base64(SHA-256(SubjectPublicKeyInfo))`, the `pin-sha256` of RFC 7469. If the server reuses the same keypair at cert renewal (renewing only the certificate, not the key), the fingerprint does not change and no catalog update is required. Some tools make a new key at every renewal (certbot does unless run with `--reuse-key`); for those, plan each renewal as a key rotation (below).
 - Advantage: no operational disruption at cert renewal
 - Risk: if the server's private key is compromised, the attacker can use the same key indefinitely until the catalog is manually updated
 - Catalog field: `"rotation_mode": "key-pinned"`
 
 **Mode B: Cert-pinning**
-The catalog entry stores the fingerprint of the server's specific certificate (including its expiry). At cert renewal (even with the same keypair), the fingerprint changes. A catalog update and enclave restart are required.
+The catalog entry stores the fingerprint of the server's specific certificate (including its expiry): `"SHA256:" + base64(SHA-256(certificate DER))`. At cert renewal (even with the same keypair), the fingerprint changes. A catalog update and enclave restart are required.
 - Advantage: automatic detection of any cert change, including unauthorized renewal
 - Risk: operational overhead at every cert renewal; agents cannot call the tool until the catalog is updated
 - Catalog field: `"rotation_mode": "cert-pinned"`
 
 **Default:** Mode A (key-pinned) for HTTP/SSE MCP servers with long-lived endpoints. Mode B for short-lived or frequently rotated certs.
+
+**Planned key rotation: backup pins.** `server.next_tls_fingerprints` lists up to four further pins, in the entry's mode, that cMCP accepts as well as `tls_fingerprint`. Publish the next key's pin there before the server switches to that key, and the switch needs no catalog change when it happens; afterwards, promote it to `tls_fingerprint` and drop the old pin. A backup pin is as trusted as the current one. A list that repeats `tls_fingerprint` is refused when the catalog loads.
+
+**Catalogs from before key pinning was enforced.** Until this release the gateway always pinned the certificate, whatever `rotation_mode` said. A key-pinned entry that holds a certificate fingerprint is still accepted, with a warning naming the key pin to use instead; it breaks at the next renewal, as it always did.
 
 **For SPIFFE-based identity:** SPIFFE SVIDs are short-lived (typically 1 hour). The catalog entry stores the SPIFFE ID URI (not the SVID certificate itself). SPIRE issues new SVIDs automatically; the SPIFFE ID URI is stable across renewals. No cert rotation policy needed when SPIFFE is the primary identity anchor.
