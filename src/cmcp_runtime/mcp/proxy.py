@@ -173,6 +173,7 @@ def _server_execution_key(entry: CatalogEntry) -> tuple[str, ...]:
         server.tls_fingerprint,
         server.spiffe_id or "",
         server.rotation_mode,
+        *server.next_tls_fingerprints,
     )
 
 
@@ -799,13 +800,19 @@ class CMCPProxy:
                 "identity is verified by CA trust only, not pinned to the catalog",
             )
             key = f"unpinned:{identity}"
-        elif not tls_pinning.FINGERPRINT_PATTERN.match(fingerprint):
+        elif not all(
+            tls_pinning.FINGERPRINT_PATTERN.match(pin)
+            for pin in (fingerprint, *entry.server.next_tls_fingerprints)
+        ) or entry.server.rotation_mode not in tls_pinning.ROTATION_MODES:
             raise UpstreamUnavailable(
-                f"Catalog tls_fingerprint for {server_url} is malformed - refusing to connect",
+                f"Catalog TLS pin for {server_url} is malformed - refusing to connect",
                 detail=f"tls_fingerprint={fingerprint[:64]!r}",
             )
         else:
-            key = f"pin:{fingerprint}"
+            # The same pins under the same mode are the same verified peer.
+            key = ":".join(
+                ("pin", entry.server.rotation_mode, fingerprint, *entry.server.next_tls_fingerprints)
+            )
 
         client = self._http_clients.get(key)
         if client is None:
@@ -816,7 +823,12 @@ class CMCPProxy:
                 )
             else:
                 client = httpx.AsyncClient(
-                    timeout=timeout, transport=tls_pinning.PinnedTransport(fingerprint)
+                    timeout=timeout,
+                    transport=tls_pinning.PinnedTransport(
+                        fingerprint,
+                        rotation_mode=entry.server.rotation_mode,
+                        next_fingerprints=entry.server.next_tls_fingerprints,
+                    ),
                 )
             self._http_clients[key] = client
         return client
