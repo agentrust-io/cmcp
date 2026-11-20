@@ -13,6 +13,8 @@ MCP separates two kinds of failure, and cMCP follows it. Both are sent with HTTP
 
 In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes.
 
+Which code a refusal carries is deliberate. A refusal the agent can act on, and that tells it nothing it does not already know, carries its own code: `RESPONSE_SIZE_EXCEEDED`, `ATTESTATION_STALE`, `CATALOG_DRIFT_DETECTED`, `UPSTREAM_UNAVAILABLE`, `UPSTREAM_TOOL_ERROR`, `KILL_SWITCH_TRIPPED`, and `TOOL_NOT_IN_CATALOG`. Every other refusal is sent as `POLICY_DENY`: a Cedar decision, and a response stopped by inspection, whose specific code (`RESPONSE_INJECTION_DETECTED`, `RESPONSE_SCHEMA_VIOLATION_STRICT`) is recorded in the audit chain only ("audit only" in the table). A prompt-injected agent must not learn what caught it. "Reserved, not sent" marks a code defined for a refusal that cMCP reports in another way today: a refusal for session sensitivity comes from the Cedar policy, as `POLICY_DENY`.
+
 ## Runtime Errors
 
 | error_code | HTTP status | log level | description | spec reference |
@@ -34,14 +36,16 @@ In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes.
 | `POLICY_DENY` | 200, tool error | INFO | Cedar policy evaluation returned deny for this call | [cedar-policy.md](cedar-policy.md) |
 | `KILL_SWITCH_TRIPPED` | 200, tool error | WARN | The calling agent is blocked by the kill switch; the refusal carries the signed receipt in `_cmcp.receipt` | [kill-switch.md](../tutorials/kill-switch.md) |
 | `CATALOG_TOOL_NAME_COLLISION` | 500 | FATAL | Two catalog entries register the same `tool_name` | [tool-identity.md](tool-identity.md) |
-| `CATALOG_DRIFT_DETECTED` | 409 | ERROR | Upstream server changed a tool definition since catalog was sealed | [attestation.md §5](attestation.md) |
+| `CATALOG_DRIFT_DETECTED` | 200, tool error | ERROR | Upstream server changed a tool definition since catalog was sealed | [attestation.md §5](attestation.md) |
+| `UPSTREAM_UNAVAILABLE` | 200, tool error | WARN | The upstream MCP server could not be reached, so the call did not complete | [failure-modes.md](failure-modes.md) |
+| `UPSTREAM_TOOL_ERROR` | 200, tool error | WARN | The upstream MCP server answered the call with an error; also sent for any other upstream failure | [failure-modes.md](failure-modes.md) |
 | `MCP_PARSE_FAILURE` | 400 | WARN | Incoming MCP JSON-RPC message failed to parse | [failure-modes.md FM-5](failure-modes.md) |
 | `MCP_INVALID_REQUEST` | 400 | WARN | Parsed JSON is not a valid JSON-RPC request shape | [failure-modes.md FM-5](failure-modes.md) |
-| `RESPONSE_SIZE_EXCEEDED` | 413 | WARN | Tool response exceeds `max_response_size_bytes` | [response-inspection.md Stage 1](response-inspection.md) |
-| `RESPONSE_INJECTION_DETECTED` | 200, tool error | ERROR | Response inspection detected indirect injection pattern | [response-inspection.md Stage 4](response-inspection.md) |
-| `RESPONSE_SCHEMA_VIOLATION_STRICT` | 409 | WARN | Tool response contains fields outside approved `output_schema` (strict mode) | [response-inspection.md Stage 2](response-inspection.md) |
-| `SESSION_SENSITIVITY_POLICY_DENY` | 200, tool error | INFO | Call denied due to session sensitivity state | [session-policy.md](session-policy.md) |
-| `SESSION_RESET_REQUIRED` | 428 | INFO | Agent attempted call that requires session reset first | [session-policy.md](session-policy.md) |
+| `RESPONSE_SIZE_EXCEEDED` | 200, tool error | WARN | Tool response exceeds `max_response_size_bytes` | [response-inspection.md Stage 1](response-inspection.md) |
+| `RESPONSE_INJECTION_DETECTED` | audit only; sent as `POLICY_DENY` | ERROR | Response inspection detected indirect injection pattern | [response-inspection.md Stage 4](response-inspection.md) |
+| `RESPONSE_SCHEMA_VIOLATION_STRICT` | audit only; sent as `POLICY_DENY` | WARN | Tool response contains fields outside approved `output_schema` (strict mode) | [response-inspection.md Stage 2](response-inspection.md) |
+| `SESSION_SENSITIVITY_POLICY_DENY` | reserved, not sent | INFO | Call denied due to session sensitivity state | [session-policy.md](session-policy.md) |
+| `SESSION_RESET_REQUIRED` | reserved, not sent | INFO | Agent attempted call that requires session reset first | [session-policy.md](session-policy.md) |
 | `SESSION_STATE_STORE_UNAVAILABLE` | startup | FATAL | A configured `session_state_path` could not be opened, so the gateway would run without the cross-instance session-state persistence the operator configured | [configuration.md](../configuration.md) |
 | `SEALED_KEY_DIGEST_MISMATCH` | startup | FATAL | `attestation.seal_signing_key` is on and no sealed key exists for this gateway digest, or the TPM refused to unseal under it. The code, policy or configuration changed without `cmcp key reseal` | [attestation.md §4.2](attestation.md) |
 | `SEALED_KEY_TPM_CHANGED` | startup | FATAL | The sealed key does not belong to this TPM: another host, the TPM was cleared, or the store was altered. A TPM that fails to answer is `SEALED_KEY_UNAVAILABLE` instead | [attestation.md §4.2](attestation.md) |
@@ -50,7 +54,7 @@ In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes.
 | `SEALED_KEY_LOCKED` | startup | FATAL | Another process holds the sealed key store | [attestation.md §4.2](attestation.md) |
 | `SEALED_KEY_UNAVAILABLE` | startup | FATAL | The TPM, tpm2-pytss or the sealed key store could not be used, or the gateway could not be measured | [attestation.md §4.2](attestation.md) |
 | `TEE_FAULT` | 200, JSON-RPC error -32603 | ERROR | TEE process fault during call execution | [failure-modes.md FM-3](failure-modes.md) |
-| `ATTESTATION_STALE` | 412 | WARN | Attestation report validity period has expired | [attestation.md §3](attestation.md) |
+| `ATTESTATION_STALE` | 200, tool error | WARN | Attestation report validity period has expired | [attestation.md §3](attestation.md) |
 | `BREAK_GLASS_ACTIVE` | 200 | WARN | Call allowed via catalog exception (break-glass procedure active) | [tool-identity.md](tool-identity.md) |
 
 ## Verification Library Errors

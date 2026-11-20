@@ -204,6 +204,30 @@ def _negotiate_protocol_version(params: dict[str, Any]) -> str:
     return _LEGACY_PROTOCOL_VERSIONS[0]
 
 
+#: The refusals whose own registered code is sent to the caller, with the text the
+#: model sees: fixed values an agent can act on, which reveal nothing it does not
+#: already know. Every other refusal (Cedar, the response scanner, gateway rules)
+#: is sent as POLICY_DENY, so the caller learns that a call was refused, never why
+#: inside the gateway (INJECT-003). Codes are in docs/spec/error-codes.md.
+_WIRE_REFUSALS: dict[str, tuple[str, str]] = {
+    "response_size_exceeded": (
+        "RESPONSE_SIZE_EXCEEDED", "Refused: the tool's response is larger than allowed",
+    ),
+    "attestation_stale": (
+        "ATTESTATION_STALE", "Refused: the gateway is not serving calls (attestation stale)",
+    ),
+    "catalog_drift": (
+        "CATALOG_DRIFT_DETECTED", "Refused: the gateway is not serving calls (catalog drift)",
+    ),
+}
+#: The codes an upstream failure is sent with (cmcp_runtime.errors). Anything else
+#: after "upstream_error:" is not reflected.
+_UPSTREAM_CODES = frozenset({"UPSTREAM_UNAVAILABLE", "UPSTREAM_TOOL_ERROR"})
+#: The proxy's reason for a tool that is not in the catalog, matched whole: a policy
+#: or scanner reason that merely mentions a catalog must not read as "unknown tool".
+_NOT_IN_CATALOG = re.compile(r"Tool '.*' not in attested catalog", re.DOTALL)
+
+
 def _tool_refusal(rpc_id: Any, text: str, cmcp_meta: dict[str, Any]) -> JSONResponse:
     """A tools/call the gateway refused or that failed, as an MCP tool execution error.
 
@@ -735,19 +759,16 @@ class MCPServer:
                     "serverInfo": {"name": "cmcp-runtime", "version": "0.1.0"},
                 },
             })
+        if method == "ping":
+            # MCP base protocol: either side may ping; the receiver answers at once.
+            return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
         # INJECT-002: sanitize method before reflecting it in the error response
         safe_method = method[:64].encode("ascii", errors="replace").decode("ascii")
-        return JSONResponse(
-            {
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": -32601,
-                    "message": f"Method not found: {safe_method}",
-                },
-                "id": rpc_id,
-            },
-            status_code=404,
-        )
+        # HTTP 200: a JSON-RPC error is a reply like any other. MCP clients raise a
+        # non-2xx status as a transport error (the TypeScript SDK's
+        # StreamableHTTPError), and on MCP's streamable HTTP a 404 means "session
+        # not found".
+        return _rpc_error(rpc_id, -32601, f"Method not found: {safe_method}")
 
     async def _trace_challenge(self, request: Request) -> Response:
         """Mint a holder-proof challenge for session admission or for one call.
@@ -822,24 +843,19 @@ class MCPServer:
             meta["session_id"] = self._session.session_id
         # The upstream server failed: the call went out, so this is not a deny.
         if deny_reason.startswith("upstream_error:"):
-            meta["error_code"] = deny_reason.removeprefix("upstream_error:")
+            code = deny_reason.removeprefix("upstream_error:")
+            meta["error_code"] = code if code in _UPSTREAM_CODES else "UPSTREAM_TOOL_ERROR"
             return _tool_refusal(rpc_id, "The tool's server failed to complete the call", meta)
-        _HEALTH_REASONS = {"attestation_stale", "catalog_drift"}
-        if result.deny_reason in _HEALTH_REASONS:
-            meta["error_code"] = result.deny_reason.upper()
-            reason = result.deny_reason.replace("_", " ")
-            return _tool_refusal(
-                rpc_id, f"Refused: the gateway is not serving calls ({reason})", meta
-            )
+        if deny_reason in _WIRE_REFUSALS:
+            meta["error_code"], text = _WIRE_REFUSALS[deny_reason]
+            return _tool_refusal(rpc_id, text, meta)
         # INJECT-003: log deny_reason internally; do not reflect internal detail to caller
         error_code = (
-            "TOOL_NOT_IN_CATALOG"
-            if "catalog" in (result.deny_reason or "")
-            else "POLICY_DENY"
+            "TOOL_NOT_IN_CATALOG" if _NOT_IN_CATALOG.fullmatch(deny_reason) else "POLICY_DENY"
         )
         logger.info(
             "POLICY_DENY: call_id=%s error_code=%s reason=%s",
-            call_id, error_code, result.deny_reason,
+            call_id, error_code, deny_reason,
         )
         if error_code == "TOOL_NOT_IN_CATALOG":
             # MCP: an unknown tool is a protocol error (-32602), not a tool result.
