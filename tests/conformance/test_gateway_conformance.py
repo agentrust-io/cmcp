@@ -193,22 +193,18 @@ def test_tools_call_allowed(client: TestClient) -> None:
 
 
 def test_tools_call_unknown_tool_denied(client: TestClient) -> None:
-    """POST /mcp tools/call for unknown tool returns error (403 or 200 with error body)."""
+    """POST /mcp tools/call for an unknown tool is refused with HTTP 200: a JSON-RPC
+    error (unknown tool) or a tool execution error, never a transport failure."""
     # The proxy mock returns denied for unknown tool because it checks "mock_tool" only.
-    # The server checks allowed=False and returns 403.
     resp = client.post("/mcp", json={
         "jsonrpc": "2.0",
         "method": "tools/call",
         "id": 3,
         "params": {"name": "unknown_tool", "arguments": {}},
     })
-    # Either 403 with JSON-RPC error body, or 200 with error field
     body = resp.json()
-    assert resp.status_code in (403, 200)
-    if resp.status_code == 403:
-        assert "error" in body
-    else:
-        assert "error" in body
+    assert resp.status_code == 200
+    assert "error" in body or body["result"]["isError"] is True
 
 
 def test_mcp_parse_error(client: TestClient) -> None:
@@ -650,18 +646,18 @@ def test_allowed_tool_call_returns_result(client: TestClient) -> None:
     assert "audit_entry_hash" in result["_cmcp"]
 
 
-def test_denied_tool_call_returns_403(denied_client: TestClient) -> None:
-    """Denied tool returns JSON-RPC error with POLICY_DENY code."""
+def test_denied_tool_call_is_a_tool_error(denied_client: TestClient) -> None:
+    """A denied tool call is a tool execution error carrying POLICY_DENY."""
     resp = denied_client.post("/mcp", json={
         "jsonrpc": "2.0",
         "method": "tools/call",
         "id": 11,
         "params": {"name": "mock_tool", "arguments": {}},
     })
-    assert resp.status_code == 403
-    body = resp.json()
-    assert "error" in body
-    assert body["error"]["data"]["error_code"] == "POLICY_DENY"
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["isError"] is True
+    assert result["_cmcp"]["error_code"] == "POLICY_DENY"
 
 
 def test_result_contains_call_id(client: TestClient) -> None:
@@ -694,17 +690,16 @@ def test_result_contains_audit_entry_hash(client: TestClient) -> None:
 
 
 def test_denied_call_has_deny_reason_in_response(denied_client: TestClient) -> None:
-    """Denied call error message is non-empty."""
+    """A denied call says it was refused, in text the model can read."""
     resp = denied_client.post("/mcp", json={
         "jsonrpc": "2.0",
         "method": "tools/call",
         "id": 14,
         "params": {"name": "mock_tool", "arguments": {}},
     })
-    assert resp.status_code == 403
-    error = resp.json()["error"]
-    assert isinstance(error["message"], str)
-    assert len(error["message"]) > 0
+    assert resp.status_code == 200
+    [content] = resp.json()["result"]["content"]
+    assert content["type"] == "text" and content["text"].startswith("Refused")
 
 
 # ---------------------------------------------------------------------------

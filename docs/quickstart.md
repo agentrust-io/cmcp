@@ -12,7 +12,7 @@ This is the hands-on first run of cMCP, for developers who want to see it work o
 
 You'll run the cMCP gateway, send it tool calls the way an agent would, and let a small set of rules written in Cedar (a policy language) decide each one. You'll see two outcomes:
 
-1. **Block** a call to a sensitive tool (`salesforce.contacts`). The gateway returns HTTP 403 and the call never reaches any upstream.
+1. **Block** a call to a sensitive tool (`salesforce.contacts`). The gateway refuses it (a tool error with `POLICY_DENY`) and the call never reaches any upstream.
 2. **Allow** a call to a non-sensitive tool (`echo`) and forward it to a small mock upstream.
 
 At the end you close the session and get a signed TRACE Claim that records both calls, which policy decided each one, and the policy bundle hash measured at startup. You inspect its signature and consistency. This software demo does not establish hardware provenance, and without a hardware TEE the runtime gives no isolation from the host it runs on.
@@ -84,7 +84,7 @@ audit_db_path: ./audit.db
 ```
 
 - `provider: auto` uses protected hardware (a TEE) if the machine has one, and falls back to software-only when `CMCP_DEV_MODE=1`
-- `enforcement_mode: enforcing` means a policy deny returns HTTP 403 and the call is not forwarded. Use `advisory` instead if you want denies logged but not blocked while you tune a new policy.
+- `enforcement_mode: enforcing` means a policy deny refuses the call (a tool error with `POLICY_DENY`) and it is not forwarded. Use `advisory` instead if you want denies logged but not blocked while you tune a new policy.
 - `policy_bundle_path` is the folder holding your rules (`.cedar` files) and `manifest.json`, together called the policy bundle
 - `catalog_path` is the JSON file listing approved tools
 
@@ -286,10 +286,10 @@ curl -i -X POST http://localhost:8443/mcp \
   }'
 ```
 
-You get back `HTTP/1.1 403 Forbidden` and a JSON-RPC error:
+You get back a refusal: HTTP 200 with a tool error, which an MCP client passes to the model:
 
 ```json
-{"jsonrpc": "2.0", "error": {"code": -32000, "message": "Request denied by policy", "data": {"error_code": "POLICY_DENY", "call_id": "..."}}, "id": 1}
+{"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "Refused by policy"}], "isError": true, "_cmcp": {"error_code": "POLICY_DENY", "call_id": "..."}}}
 ```
 
 This is the point of the gateway: the sensitive call was stopped at the policy boundary. No upstream needed to be running for this to work.

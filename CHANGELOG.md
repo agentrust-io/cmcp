@@ -220,6 +220,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a refused or failed `tools/call` is now an MCP tool execution
+  error, not an HTTP 403. MCP clients raise any non-2xx status on the MCP
+  endpoint as a broken connection, so agents saw a transport failure where the
+  gateway had refused a call, and the stdio bridge reduced it to "cMCP gateway
+  returned HTTP 403". A policy deny, a kill-switch refusal, a response refused
+  after inspection, an upstream failure (was 502) and a gateway that cannot
+  serve calls (was 503) now return HTTP 200 with `result.isError: true`, a
+  short text such as `Refused by policy`, and `error_code`, `call_id`,
+  `audit_entry_hash`, `advice` and `receipt` under `result._cmcp`, where a
+  successful call carries its metadata. An unknown tool (`TOOL_NOT_IN_CATALOG`,
+  code `-32602`), invalid params and an internal fault (`TEE_FAULT`, code
+  `-32603`) stay JSON-RPC errors, sent with HTTP 200. Clients that read
+  `error.data` from a deny read `result._cmcp` instead. See
+  `docs/spec/error-codes.md`. `KILL_SWITCH_TRIPPED` is now in the registry.
 - **Breaking:** an Agent Manifest binding now requires issuer key
   authorization (Agent Manifest spec §5.3.3). The trust anchor at
   `agent_manifest.trust_anchor_path` carries an `issuers` list of SPIFFE URIs

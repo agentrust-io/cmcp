@@ -72,8 +72,8 @@ async def test_session_is_sealed_at_the_call_that_trips_the_switch(tmp_path):
     async with _client(server) as client:
         for i in range(min_calls):
             resp = await client.post("/mcp", json=_tool_call_body(str(i)), headers=_bearer())
-            assert resp.status_code == 403
-            assert resp.json()["error"]["data"]["error_code"] == "POLICY_DENY"
+            assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+            assert resp.json()["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
 
         # The client never closed the session, and it is closed anyway.
         claim = server._session_manager.get_trace_claim(sid)
@@ -91,8 +91,8 @@ async def test_session_is_sealed_at_the_call_that_trips_the_switch(tmp_path):
         after = await asyncio.wait_for(
             client.post("/mcp", json=_tool_call_body("after"), headers=_bearer()), 5
         )
-        assert after.status_code == 403
-        assert after.json()["error"]["data"]["error_code"] == "KILL_SWITCH_TRIPPED"
+        assert after.status_code == 200 and after.json()["result"]["isError"] is True
+        assert after.json()["result"]["_cmcp"]["error_code"] == "KILL_SWITCH_TRIPPED"
 
 
 @pytest.mark.asyncio
@@ -162,7 +162,7 @@ async def test_operator_trip_stops_the_session_and_returns_its_claim(tmp_path):
         assert entry.detail["credential_verified"] == "operator_token"
 
         refused = await client.post("/mcp", json=_tool_call_body(), headers=_bearer())
-        assert refused.status_code == 403
+        assert refused.status_code == 200 and refused.json()["result"]["isError"] is True
         again = await client.post("/kill-switch/trip", json=_trip_body(), headers=_operator())
         assert again.status_code == 409
 

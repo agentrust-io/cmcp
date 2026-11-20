@@ -466,7 +466,8 @@ def test_non_string_name_returns_invalid_params_not_500(bad_name):
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": bad_name, "arguments": {}}, "id": 1},
     )
-    assert resp.status_code == 400
+    # A JSON-RPC protocol error, sent with HTTP 200 as MCP's streamable HTTP expects.
+    assert resp.status_code == 200
     body = resp.json()
     assert body["error"]["code"] == -32602
     assert "name" in body["error"]["message"]
@@ -480,7 +481,7 @@ def test_non_object_arguments_returns_invalid_params_not_silently_accepted(bad_a
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "safe_tool", "arguments": bad_arguments}, "id": 1},
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200
     body = resp.json()
     assert body["error"]["code"] == -32602
     assert "arguments" in body["error"]["message"]
@@ -489,7 +490,7 @@ def test_non_object_arguments_returns_invalid_params_not_silently_accepted(bad_a
 
 
 def test_deny_response_does_not_include_internal_reason():
-    """INJECT-003 - internal deny_reason must not appear in 403 response body."""
+    """INJECT-003 - internal deny_reason must not appear in the refusal."""
     proxy = MagicMock()
     proxy._catalog = MagicMock()
     proxy._catalog.entries = {}
@@ -508,14 +509,17 @@ def test_deny_response_does_not_include_internal_reason():
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
     )
-    assert resp.status_code == 403
+    assert resp.status_code == 200
     body = resp.json()
     assert "Cedar eval error" not in str(body)
     assert "AttributeAccessError" not in str(body)
-    assert body["error"]["message"] == "Request denied by policy"
+    # A tool execution error the client hands to the model, not a transport failure.
+    assert body["result"]["isError"] is True
+    assert body["result"]["content"] == [{"type": "text", "text": "Refused by policy"}]
+    assert body["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
 
 
-def test_upstream_error_deny_reason_returns_502():
+def test_upstream_error_is_a_tool_error_not_a_deny():
     proxy = MagicMock()
     proxy._catalog = MagicMock()
     proxy._catalog.entries = {}
@@ -534,14 +538,15 @@ def test_upstream_error_deny_reason_returns_502():
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
     )
-    assert resp.status_code == 502
-    body = resp.json()
-    assert body["error"]["message"] == "Upstream MCP server error"
-    assert body["error"]["data"]["error_code"] == "CONNECTION_REFUSED"
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == "The tool's server failed to complete the call"
+    assert result["_cmcp"]["error_code"] == "CONNECTION_REFUSED"
 
 
 @pytest.mark.parametrize("reason", ["attestation_stale", "catalog_drift"])
-def test_health_deny_reason_returns_503(reason):
+def test_health_deny_reason_is_a_tool_error_naming_the_reason(reason):
     proxy = MagicMock()
     proxy._catalog = MagicMock()
     proxy._catalog.entries = {}
@@ -560,10 +565,11 @@ def test_health_deny_reason_returns_503(reason):
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
     )
-    assert resp.status_code == 503
-    body = resp.json()
-    assert body["error"]["message"] == reason
-    assert body["error"]["data"]["error_code"] == reason.upper()
+    assert resp.status_code == 200
+    result = resp.json()["result"]
+    assert result["isError"] is True
+    assert reason.replace("_", " ") in result["content"][0]["text"]
+    assert result["_cmcp"]["error_code"] == reason.upper()
 
 
 def test_deny_response_includes_advice_when_present():
@@ -587,8 +593,8 @@ def test_deny_response_includes_advice_when_present():
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
     )
-    assert resp.status_code == 403
-    assert resp.json()["error"]["data"]["advice"] == {"escalation": "HITL"}
+    assert resp.status_code == 200
+    assert resp.json()["result"]["_cmcp"]["advice"] == {"escalation": "HITL"}
 
 
 # ── #518: strict jsonrpc/id validation, matching scripts/mock_upstream.py ────
@@ -688,7 +694,7 @@ def test_arguments_exceeding_depth_cap_returns_invalid_params():
             "id": 1,
         },
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
@@ -705,7 +711,7 @@ def test_depth_cap_violation_inside_a_list_is_caught():
             "id": 1,
         },
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
@@ -759,7 +765,7 @@ def test_arguments_exceeding_key_cap_returns_invalid_params():
             "id": 1,
         },
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
@@ -792,7 +798,7 @@ def test_string_exceeding_length_cap_returns_invalid_params():
             "id": 1,
         },
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
@@ -811,7 +817,7 @@ def test_oversized_object_key_returns_invalid_params():
             "id": 1,
         },
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
@@ -844,7 +850,7 @@ def test_multibyte_string_length_measured_in_bytes_not_characters():
     resp = client.post(
         "/mcp", content=body, headers={"Content-Type": "application/json"}
     )
-    assert resp.status_code == 400
+    assert resp.status_code == 200  # JSON-RPC error, HTTP 200
     assert resp.json()["error"]["code"] == -32602
 
 
