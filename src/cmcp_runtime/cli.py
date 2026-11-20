@@ -494,6 +494,109 @@ def measure(config: str, as_json: bool) -> None:
 
 
 @main.group()
+def catalog() -> None:
+    """Build the tool catalog from MCP servers, and check one against them."""
+
+
+def _vocabulary(config: str | None) -> dict[str, frozenset[str]]:
+    """The deployment's added sensitivity levels and compliance domains."""
+    if config is None:
+        return {}
+    from cmcp_runtime.config import load_config
+
+    cfg = load_config(config)
+    return {
+        "extra_sensitivity_levels": frozenset(cfg.sensitivity.vocabulary),
+        "extra_compliance_domains": frozenset(cfg.sensitivity.compliance_domains),
+    }
+
+
+@catalog.command("generate")
+@click.option("--servers", required=True, type=click.Path(exists=True, dir_okay=False),
+              help="Servers file: the servers and your decisions about them")
+@click.option("--approved-by", required=True, help="Who approves this catalog")
+@click.option("--out", default="catalog.json", show_default=True,
+              type=click.Path(dir_okay=False), help="Catalog to write")
+@click.option("--replace", is_flag=True,
+              help="Overwrite --out; unchanged entries keep when and by whom they were approved")
+@click.option("--interactive", is_flag=True,
+              help="Confirm each server, then each tool, before it is written")
+@click.option("--config", type=click.Path(exists=True, dir_okay=False),
+              help="cmcp-config.yaml, for its added sensitivity levels and compliance domains")
+def catalog_generate(
+    servers: str, approved_by: str, out: str, replace: bool, interactive: bool,
+    config: str | None,
+) -> None:
+    """Write a catalog of what the servers advertise now.
+
+    This trusts what each server advertises now and pins the TLS certificate (or
+    stdio binary) it presents now; set tls_fingerprint or binary_digest in the
+    servers file to verify instead. Read the summary before deploying it.
+    """
+    import asyncio
+    import os
+
+    from cmcp_runtime.catalog.generate import (
+        CatalogGenerationError,
+        generate,
+        load_servers_file,
+        write_catalog,
+    )
+    from cmcp_runtime.errors import CMCPError
+
+    if interactive and not sys.stdin.isatty():
+        raise click.UsageError("--interactive needs a terminal; leave it out in scripts and CI")
+    try:
+        vocabulary = _vocabulary(config)
+        specs = load_servers_file(servers, **vocabulary)
+        existing = None
+        if replace and os.path.exists(out):
+            with open(out, encoding="utf-8") as handle:
+                existing = json.load(handle)
+        entries = asyncio.run(generate(
+            specs, approved_by=approved_by, interactive=interactive,
+            ask=input, say=click.echo, existing=existing,
+        ))
+        digest = write_catalog(entries, out, replace=replace, **vocabulary)
+    except (CatalogGenerationError, CMCPError, ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"\nWrote {len(entries)} tools to {out}.")
+    click.echo(f"Catalog hash: {digest}  (set CMCP_CATALOG_HASH to this to pin it)")
+
+
+@catalog.command("check")
+@click.option("--catalog", "catalog_path", default="catalog.json", show_default=True,
+              type=click.Path(exists=True, dir_okay=False), help="Catalog to check")
+@click.option("--servers", type=click.Path(exists=True, dir_okay=False),
+              help="The servers file it was generated from, so excluded tools are not new")
+@click.option("--config", type=click.Path(exists=True, dir_okay=False),
+              help="cmcp-config.yaml, for its added sensitivity levels and compliance domains")
+def catalog_check(catalog_path: str, servers: str | None, config: str | None) -> None:
+    """Compare a catalog with what its servers advertise now. Exits 1 on any
+    difference: a changed, withdrawn or new tool, or a server that is not the
+    one pinned or cannot be reached."""
+    import asyncio
+
+    from cmcp_runtime.catalog.generate import check, load_servers_file
+    from cmcp_runtime.errors import CMCPError
+
+    try:
+        specs = load_servers_file(servers, **_vocabulary(config)) if servers else None
+        with open(catalog_path, encoding="utf-8") as handle:
+            entries = json.load(handle)
+        if not isinstance(entries, list):
+            raise ValueError("a catalog is a JSON list of entries")
+        differences = asyncio.run(check(entries, specs))
+    except (CMCPError, ValueError, OSError, KeyError, TypeError) as exc:
+        raise click.ClickException(f"cannot check {catalog_path}: {exc}") from exc
+    for d in differences:
+        click.echo(f"{d.change:12} {d.tool_name}  {d.detail}")
+    if differences:
+        sys.exit(1)
+    click.echo(f"{catalog_path} matches what its servers advertise.")
+
+
+@main.group()
 def key() -> None:
     """Manage the sealed TRACE signing key (attestation.seal_signing_key, TPM tier)."""
 
