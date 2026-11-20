@@ -204,25 +204,45 @@ def _negotiate_protocol_version(params: dict[str, Any]) -> str:
     return _LEGACY_PROTOCOL_VERSIONS[0]
 
 
+def _tool_refusal(rpc_id: Any, text: str, cmcp_meta: dict[str, Any]) -> JSONResponse:
+    """A tools/call the gateway refused or that failed, as an MCP tool execution error.
+
+    MCP reports a refused or failed call as a result with ``isError`` (HTTP 200),
+    so the client hands it to the model, which can try another way. A non-2xx
+    status would read to MCP clients as a broken transport instead. The details
+    are under ``_cmcp``, where a successful call carries them too.
+    """
+    return JSONResponse({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "content": [{"type": "text", "text": text}],
+            "isError": True,
+            "_cmcp": cmcp_meta,
+        },
+    })
+
+
+def _rpc_error(
+    rpc_id: Any, code: int, message: str, data: dict[str, Any] | None = None
+) -> JSONResponse:
+    """A JSON-RPC protocol error for a tools/call (unknown tool, bad params, internal
+    fault). Sent with HTTP 200, as MCP's streamable HTTP transport expects for a
+    JSON-RPC response; a non-2xx status means a transport failure to MCP clients."""
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return JSONResponse({"jsonrpc": "2.0", "error": error, "id": rpc_id})
+
+
 def _kill_switch_response(
     rpc_id: Any, agent_id: str | None, receipt: dict[str, Any] | None = None
 ) -> JSONResponse:
-    """JSON-RPC refusal for a call arriving while the kill switch holds the gateway stopped."""
-    data: dict[str, Any] = {"error_code": "KILL_SWITCH_TRIPPED", "agent_id": agent_id}
+    """Refusal for a call arriving while the kill switch holds the gateway stopped."""
+    meta: dict[str, Any] = {"error_code": "KILL_SWITCH_TRIPPED", "agent_id": agent_id}
     if receipt is not None:
-        data["receipt"] = receipt
-    return JSONResponse(
-        {
-            "jsonrpc": "2.0",
-            "error": {
-                "code": -32000,
-                "message": "Agent identity blocked by the kill switch",
-                "data": data,
-            },
-            "id": rpc_id,
-        },
-        status_code=403,
-    )
+        meta["receipt"] = receipt
+    return _tool_refusal(rpc_id, "Refused: this agent is blocked by the kill switch", meta)
 
 
 def _kill_switch_conflict(agent_id: str) -> JSONResponse:
@@ -794,41 +814,22 @@ class MCPServer:
         return JSONResponse(result)
 
     def _deny_response(self, rpc_id: Any, call_id: str, result: Any) -> JSONResponse:
-        """Build the JSON-RPC error response for a policy-denied tool call."""
+        """The response for a tools/call that was not allowed: a tool execution
+        error, except for an unknown tool, which MCP makes a protocol error."""
         deny_reason = result.deny_reason or ""
-        # Upstream transport/tool failure is a 502, not a policy deny.
+        meta: dict[str, Any] = {"call_id": call_id, "audit_entry_hash": result.audit_entry_hash}
+        if self._session is not None:
+            meta["session_id"] = self._session.session_id
+        # The upstream server failed: the call went out, so this is not a deny.
         if deny_reason.startswith("upstream_error:"):
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32000,
-                        "message": "Upstream MCP server error",
-                        "data": {
-                            "error_code": deny_reason.removeprefix("upstream_error:"),
-                            "call_id": call_id,
-                        },
-                    },
-                    "id": rpc_id,
-                },
-                status_code=502,
-            )
+            meta["error_code"] = deny_reason.removeprefix("upstream_error:")
+            return _tool_refusal(rpc_id, "The tool's server failed to complete the call", meta)
         _HEALTH_REASONS = {"attestation_stale", "catalog_drift"}
         if result.deny_reason in _HEALTH_REASONS:
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32000,
-                        "message": result.deny_reason,
-                        "data": {
-                            "error_code": result.deny_reason.upper(),
-                            "call_id": call_id,
-                        },
-                    },
-                    "id": rpc_id,
-                },
-                status_code=503,
+            meta["error_code"] = result.deny_reason.upper()
+            reason = result.deny_reason.replace("_", " ")
+            return _tool_refusal(
+                rpc_id, f"Refused: the gateway is not serving calls ({reason})", meta
             )
         # INJECT-003: log deny_reason internally; do not reflect internal detail to caller
         error_code = (
@@ -840,27 +841,17 @@ class MCPServer:
             "POLICY_DENY: call_id=%s error_code=%s reason=%s",
             call_id, error_code, result.deny_reason,
         )
-        error_data: dict[str, Any] = {
-            "error_code": error_code,
-            "call_id": call_id,
-        }
+        if error_code == "TOOL_NOT_IN_CATALOG":
+            # MCP: an unknown tool is a protocol error (-32602), not a tool result.
+            return _rpc_error(rpc_id, -32602, "Unknown tool",
+                              {"error_code": error_code, "call_id": call_id})
+        meta["error_code"] = error_code
         # Advice annotations come from the hash-pinned policy bundle
         # (operator-authored, not caller input), so reflecting them does
         # not violate INJECT-003. They carry e.g. HITL escalation payloads.
         if result.advice:
-            error_data["advice"] = result.advice
-        return JSONResponse(
-            {
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": -32000,
-                    "message": "Request denied by policy",
-                    "data": error_data,
-                },
-                "id": rpc_id,
-            },
-            status_code=403,
-        )
+            meta["advice"] = result.advice
+        return _tool_refusal(rpc_id, "Refused by policy", meta)
 
     async def _handle_tool_call(self, rpc_id: Any, params: dict[str, Any]) -> Response:
         """Route a tools/call request through the proxy."""
@@ -873,43 +864,19 @@ class MCPServer:
         # prevent, just unguarded here.
         raw_name = params.get("name", "")
         if not isinstance(raw_name, str):
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {"code": -32602, "message": "Invalid params: name must be a string"},
-                    "id": rpc_id,
-                },
-                status_code=400,
-            )
+            return _rpc_error(rpc_id, -32602, "Invalid params: name must be a string")
         # POLICY-002: canonicalize tool names at ingress so Cedar policy, catalog, and
         # request all use the same case - prevents case-variant bypass of deny rules.
         tool_name: str = raw_name.lower()
         arguments: dict[str, Any] = params.get("arguments", {})
         if not isinstance(arguments, dict):
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32602,
-                        "message": "Invalid params: arguments must be an object",
-                    },
-                    "id": rpc_id,
-                },
-                status_code=400,
-            )
+            return _rpc_error(rpc_id, -32602, "Invalid params: arguments must be an object")
 
         # #518/#562: depth, key-count and string-length caps, matching
         # scripts/mock_upstream.py.
         violation = _arg_shape_violation(arguments)
         if violation is not None:
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {"code": -32602, "message": f"Invalid params: {violation}"},
-                    "id": rpc_id,
-                },
-                status_code=400,
-            )
+            return _rpc_error(rpc_id, -32602, f"Invalid params: {violation}")
 
         call_id = str(uuid.uuid4())
         # A malformed _cmcp (string, list, number) must not 500 the call path.
@@ -977,18 +944,8 @@ class MCPServer:
         except Exception as exc:
             logger.error("TEE_FAULT during call_tool: call_id=%s error=%s", call_id, exc)
             await self._observe_for_kill_switch(call_id)
-            return JSONResponse(
-                {
-                    "jsonrpc": "2.0",
-                    "error": {
-                        "code": -32000,
-                        "message": "Internal error",
-                        "data": {"error_code": "TEE_FAULT", "call_id": call_id},
-                    },
-                    "id": rpc_id,
-                },
-                status_code=500,
-            )
+            return _rpc_error(rpc_id, -32603, "Internal error",
+                              {"error_code": "TEE_FAULT", "call_id": call_id})
 
         await self._observe_for_kill_switch(call_id)
         if not result.allowed:
