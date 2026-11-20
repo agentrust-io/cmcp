@@ -27,13 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cmcp catalog generate` builds `catalog.json` from what your MCP servers
   advertise, asking them the way the gateway does, with the operator's
   decisions (compliance domain, sensitivity, BAA, exclusions, per-tool
-  overrides) from a servers file. It pins the TLS certificate or stdio binary
-  each server presented, or verifies an expected one; prints every tool it adds;
+  overrides) from a servers file. It pins the TLS key (or, with `cert-pinned`,
+  the certificate) or stdio binary each server presented, or verifies an
+  expected one, with backup pins for a key rotation; prints every tool it adds;
   writes only what the gateway's loader accepts; and never overwrites a catalog
   without `--replace`, which keeps the approval of unchanged entries.
   `--interactive` confirms each server and each tool. `cmcp catalog check`
   compares a catalog with what its servers advertise now and exits 1 on any
-  difference, for CI. See `docs/tutorials/tool-catalog-authoring.md`.
+  difference, for CI, including a server that now presents its backup pin
+  (`rotated`). `cmcp catalog pin` prints the pins of a certificate, certificate
+  request or public key. See `docs/tutorials/tool-catalog-authoring.md`.
 
 - **A sealed TRACE signing key on the TPM tier (#462), off by default.** With
   `attestation.seal_signing_key` and `provider: tpm`, the signing key survives

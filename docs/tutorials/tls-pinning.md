@@ -111,7 +111,7 @@ cMCP checks this pin every time it connects to the tool server. If the server pr
 
 A key pin survives a certificate renewal only if the renewal keeps the key. Some tools make a new key every time (certbot does, unless run with `--reuse-key`). When the key itself changes, plan the rotation with a backup pin:
 
-1. Create the server's next key, and compute its pin as above (from a certificate or CSR made with it).
+1. Create the server's next key, and compute its pin: `cmcp catalog pin next.csr` prints it from a certificate request, public key or certificate (or use the `openssl` pipeline above on a certificate).
 2. Add it to the catalog entry and roll the catalog out:
 
    ```json

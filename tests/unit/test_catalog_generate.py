@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import pathlib
 import ssl
 import sys
 import textwrap
@@ -99,7 +100,8 @@ def tls(tmp_path_factory):
     (directory / "key.pem").write_bytes(key_pem)
     (directory / "cert.pem").write_bytes(cert_pem)
     return {"key_file": str(directory / "key.pem"), "cert_file": str(directory / "cert.pem"),
-            "fingerprint": tls_pinning.fingerprint_from_der(cert_der)}
+            "fingerprint": tls_pinning.fingerprint_from_der(cert_der),
+            "key_pin": tls_pinning.key_fingerprint_from_der(cert_der)}
 
 
 @pytest.fixture
@@ -267,20 +269,27 @@ async def test_plain_http_lists_every_page_and_applies_the_operators_decisions(t
     assert "weather.debug  (excluded" in text
 
 
-async def test_https_pins_the_certificate_it_was_listed_over(tls_server, tls):
+async def test_https_pins_the_key_it_was_listed_over(tls_server, tls):
     url, _ = tls_server
     lines: list[str] = []
     [entry] = await _generate(_spec(url), say=lines.append)
-    assert entry["server"]["tls_fingerprint"] == tls["fingerprint"]
-    assert entry["server"]["rotation_mode"] == "cert-pinned"
+    assert entry["server"]["tls_fingerprint"] == tls["key_pin"]
+    assert entry["server"]["rotation_mode"] == "key-pinned"
+    assert "next_tls_fingerprints" not in entry["server"]
     assert "pinned on first use" in "\n".join(lines)
 
 
-async def test_https_verifies_an_expected_certificate(tls_server, tls):
+async def test_https_can_pin_the_certificate_instead(tls_server, tls):
+    [entry] = await _generate(_spec(tls_server[0], rotation_mode="cert-pinned"))
+    assert entry["server"]["tls_fingerprint"] == tls["fingerprint"]
+    assert entry["server"]["rotation_mode"] == "cert-pinned"
+
+
+async def test_https_verifies_an_expected_pin(tls_server, tls):
     url, _ = tls_server
     lines: list[str] = []
-    await _generate(_spec(url, tls_fingerprint=tls["fingerprint"]), say=lines.append)
-    assert "(verified)" in "\n".join(lines)
+    await _generate(_spec(url, tls_fingerprint=tls["key_pin"]), say=lines.append)
+    assert "key-pinned, verified)" in "\n".join(lines)
     with pytest.raises(ServerIdentityMismatch, match="not the expected"):
         await _generate(_spec(url, tls_fingerprint="SHA256:" + "B" * 43 + "="))
 
@@ -528,7 +537,8 @@ async def test_the_listing_is_pinned_to_the_certificate_that_was_fingerprinted(
     first is not the one the listing connection gets, nothing is pinned."""
     from cmcp_runtime.catalog import generate as module
 
-    monkeypatch.setattr(module, "_peer_fingerprint", lambda host, port: "SHA256:" + "C" * 43 + "=")
+    other = _generate_self_signed_cert()[2]  # another server's certificate
+    monkeypatch.setattr(module, "_peer_certificate", lambda host, port: other)
     with pytest.raises(CatalogGenerationError, match="tools/list failed"):
         await _generate(_spec(tls_server[0]))
 
@@ -551,3 +561,112 @@ def test_cli_reports_a_bad_config_instead_of_crashing(tools_server, tmp_path):
     ])
     assert done.exit_code == 1 and "Error:" in done.output
     assert not isinstance(done.exception, Exception) or isinstance(done.exception, SystemExit)
+
+
+
+# ── Key rotation ──────────────────────────────────────────────────────────────
+
+OTHER_PIN = "SHA256:" + "C" * 43 + "="
+
+
+async def test_backup_pins_are_written_and_listed(tls_server, tls):
+    lines: list[str] = []
+    [entry] = await _generate(_spec(tls_server[0], next_tls_fingerprints=(OTHER_PIN,)),
+                              say=lines.append)
+    assert entry["server"]["next_tls_fingerprints"] == [OTHER_PIN]
+    assert f"backup pin {OTHER_PIN}" in "\n".join(lines)
+
+
+async def test_a_server_presenting_its_backup_pin_keeps_the_configured_one(tls_server, tls):
+    """Mid-rotation: the server already uses the next key."""
+    lines: list[str] = []
+    [entry] = await _generate(
+        _spec(tls_server[0], tls_fingerprint=OTHER_PIN, next_tls_fingerprints=(tls["key_pin"],)),
+        say=lines.append,
+    )
+    assert entry["server"]["tls_fingerprint"] == OTHER_PIN
+    assert entry["server"]["next_tls_fingerprints"] == [tls["key_pin"]]
+    assert "presents a backup pin" in "\n".join(lines)
+
+
+async def test_a_legacy_certificate_pin_is_replaced_by_the_key_pin(tls_server, tls):
+    lines: list[str] = []
+    [entry] = await _generate(_spec(tls_server[0], tls_fingerprint=tls["fingerprint"]),
+                              say=lines.append)
+    assert entry["server"]["tls_fingerprint"] == tls["key_pin"]
+    assert "the key pin replaces it" in "\n".join(lines)
+
+
+async def test_check_reports_a_rotation_to_promote(tls_server, tls):
+    [entry] = await _generate(_spec(tls_server[0]))
+    entry["server"]["tls_fingerprint"] = OTHER_PIN
+    entry["server"]["next_tls_fingerprints"] = [tls["key_pin"]]
+    [found] = await check([entry])
+    assert found.change == "rotated" and tls["key_pin"] in found.detail
+
+
+async def test_check_reports_a_legacy_pin_and_still_compares_tools(tls_server, tls):
+    url, handler = tls_server
+    [entry] = await _generate(_spec(url))
+    entry["server"]["tls_fingerprint"] = tls["fingerprint"]  # as written before key pinning
+    handler.tools = [dict(WEATHER, description="Changed")]
+    found = {(d.change, d.tool_name) for d in await check([entry])}
+    assert found == {("legacy-pin", "*"), ("changed", "weather.get")}
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ("    rotation_mode: pinned-somehow\n", "rotation_mode must be"),
+        ("    next_tls_fingerprints: [md5]\n", "next_tls_fingerprints must be"),
+        ("    next_tls_fingerprints: [" + ", ".join(["SHA256:" + c * 43 + "=" for c in "CDEFG"]) + "]\n",
+         "next_tls_fingerprints must be"),
+        ("    tls_fingerprint: SHA256:" + "C" * 43 + "=\n    next_tls_fingerprints: [SHA256:"
+         + "C" * 43 + "=]\n", "repeats tls_fingerprint"),
+    ],
+)
+def test_bad_pin_settings_are_refused(tmp_path, extra, message):
+    path = tmp_path / "servers.yaml"
+    path.write_text(GOOD.replace("    exclude: [weather.debug]\n", extra + "    exclude: [weather.debug]\n"))
+    with pytest.raises(CatalogGenerationError, match=message):
+        load_servers_file(path)
+
+
+def test_a_stdio_server_takes_no_tls_pin(tmp_path):
+    path = tmp_path / "servers.yaml"
+    path.write_text(GOOD.replace("    command: npx\n", "    command: npx\n    rotation_mode: key-pinned\n"))
+    with pytest.raises(CatalogGenerationError, match="no TLS pin"):
+        load_servers_file(path)
+
+
+def test_pins_from_a_certificate_a_request_or_a_public_key(tls):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    from cryptography.x509.oid import NameOID
+
+    from cmcp_runtime.catalog.generate import pins_from_pem
+
+    cert_pem = pathlib.Path(tls["cert_file"]).read_bytes()
+    assert pins_from_pem(cert_pem) == {"key-pinned": tls["key_pin"], "cert-pinned": tls["fingerprint"]}
+    key = load_pem_private_key(pathlib.Path(tls["key_file"]).read_bytes(), password=None)
+    csr = (x509.CertificateSigningRequestBuilder()
+           .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "next")]))
+           .sign(key, hashes.SHA256()))
+    assert pins_from_pem(csr.public_bytes(serialization.Encoding.PEM)) == {"key-pinned": tls["key_pin"]}
+    public = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                           serialization.PublicFormat.SubjectPublicKeyInfo)
+    assert pins_from_pem(public) == {"key-pinned": tls["key_pin"]}
+    with pytest.raises(CatalogGenerationError, match="not a PEM"):
+        pins_from_pem(b"not pem")
+
+
+def test_cli_pin(tls, tmp_path):
+    done = CliRunner().invoke(cli, ["catalog", "pin", tls["cert_file"]])
+    assert done.exit_code == 0
+    assert f"key-pinned:   {tls['key_pin']}" in done.output
+    assert f"cert-pinned:  {tls['fingerprint']}" in done.output
+    junk = tmp_path / "junk.pem"
+    junk.write_text("nope")
+    bad = CliRunner().invoke(cli, ["catalog", "pin", str(junk)])
+    assert bad.exit_code == 1 and "not a PEM" in bad.output
