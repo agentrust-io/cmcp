@@ -374,7 +374,8 @@ def test_unknown_method_non_ascii_is_replaced():
         "/mcp",
         json={"jsonrpc": "2.0", "method": "tools/call😀emoji-injection", "id": 1},
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 200  # a JSON-RPC error, not an HTTP failure
+    assert resp.json()["error"]["code"] == -32601
     msg = resp.json()["error"]["message"]
     assert msg.isascii()
 
@@ -388,9 +389,17 @@ def test_unknown_method_truncated_at_64_chars():
         "/mcp",
         json={"jsonrpc": "2.0", "method": long_method, "id": 1},
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 200
     msg = resp.json()["error"]["message"]
     assert len(msg) <= len("Method not found: ") + 64
+
+
+def test_ping_is_answered():
+    """MCP base protocol: a ping gets an empty result."""
+    client = TestClient(_make_server().app, raise_server_exceptions=False)
+    resp = client.post("/mcp", json={"jsonrpc": "2.0", "method": "ping", "id": 7})
+    assert resp.status_code == 200
+    assert resp.json() == {"jsonrpc": "2.0", "id": 7, "result": {}}
 
 
 # ── INJECT-003: deny_reason not reflected to caller ──────────────────────────
@@ -525,7 +534,7 @@ def test_upstream_error_is_a_tool_error_not_a_deny():
     proxy._catalog.entries = {}
     proxy.call_tool = AsyncMock(return_value=MagicMock(
         allowed=False,
-        deny_reason="upstream_error:CONNECTION_REFUSED",
+        deny_reason="upstream_error:UPSTREAM_UNAVAILABLE",
         audit_entry_hash=None,
         would_have_denied=False,
         latency_us=0,
@@ -542,11 +551,14 @@ def test_upstream_error_is_a_tool_error_not_a_deny():
     result = resp.json()["result"]
     assert result["isError"] is True
     assert result["content"][0]["text"] == "The tool's server failed to complete the call"
-    assert result["_cmcp"]["error_code"] == "CONNECTION_REFUSED"
+    assert result["_cmcp"]["error_code"] == "UPSTREAM_UNAVAILABLE"
 
 
-@pytest.mark.parametrize("reason", ["attestation_stale", "catalog_drift"])
-def test_health_deny_reason_is_a_tool_error_naming_the_reason(reason):
+@pytest.mark.parametrize(
+    "reason, code",
+    [("attestation_stale", "ATTESTATION_STALE"), ("catalog_drift", "CATALOG_DRIFT_DETECTED")],
+)
+def test_health_deny_reason_is_a_tool_error_naming_the_reason(reason, code):
     proxy = MagicMock()
     proxy._catalog = MagicMock()
     proxy._catalog.entries = {}
@@ -569,7 +581,7 @@ def test_health_deny_reason_is_a_tool_error_naming_the_reason(reason):
     result = resp.json()["result"]
     assert result["isError"] is True
     assert reason.replace("_", " ") in result["content"][0]["text"]
-    assert result["_cmcp"]["error_code"] == reason.upper()
+    assert result["_cmcp"]["error_code"] == code  # registered in docs/spec/error-codes.md
 
 
 def test_deny_response_includes_advice_when_present():
@@ -909,3 +921,58 @@ def test_oversized_notification_returns_413():
         server = MCPServer(proxy, max_request_bytes=16)
     client = TestClient(server.app, raise_server_exceptions=False)
     assert client.post("/mcp", content=json.dumps(_NOTIFICATION).encode()).status_code == 413
+
+
+# ── Which refusal codes reach the caller ─────────────────────────────────────
+
+
+def _refused(deny_reason: str) -> dict:
+    proxy = MagicMock()
+    proxy._catalog = MagicMock()
+    proxy._catalog.entries = {}
+    proxy.call_tool = AsyncMock(return_value=MagicMock(
+        allowed=False, deny_reason=deny_reason, audit_entry_hash=None,
+        would_have_denied=False, latency_us=0, advice=None,
+    ))
+    with patch("cmcp_runtime.mcp.server.StatelessKernel"):
+        server = MCPServer(proxy)
+    client = TestClient(server.app, raise_server_exceptions=False)
+    resp = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
+    )
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def test_a_response_over_the_size_limit_says_so():
+    result = _refused("response_size_exceeded")["result"]
+    assert result["isError"] is True
+    assert result["_cmcp"]["error_code"] == "RESPONSE_SIZE_EXCEEDED"
+    assert "larger than allowed" in result["content"][0]["text"]
+
+
+def test_the_injection_scanner_is_not_revealed():
+    """A prompt-injected agent must not learn that the scanner caught it."""
+    body = _refused("response_blocked_by_scanner")
+    assert body["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
+    assert body["result"]["content"][0]["text"] == "Refused by policy"
+    assert "scanner" not in str(body)
+
+
+def test_a_policy_reason_mentioning_a_catalog_is_not_an_unknown_tool():
+    body = _refused("Cedar: forbid on resource.catalog_tier == 'restricted'")
+    assert body["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
+    assert "restricted" not in str(body)
+
+
+def test_the_proxys_unknown_tool_reason_is_an_unknown_tool():
+    body = _refused("Tool 'no.such' not in attested catalog")
+    assert body["error"]["code"] == -32602
+    assert body["error"]["data"]["error_code"] == "TOOL_NOT_IN_CATALOG"
+
+
+def test_an_unregistered_upstream_code_is_not_reflected():
+    body = _refused("upstream_error:SOMETHING_INTERNAL")
+    assert body["result"]["_cmcp"]["error_code"] == "UPSTREAM_TOOL_ERROR"
+    assert "SOMETHING_INTERNAL" not in str(body)

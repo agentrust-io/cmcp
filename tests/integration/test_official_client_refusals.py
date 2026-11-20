@@ -113,3 +113,23 @@ async def test_the_stdio_bridge_passes_a_refusal_through(gateway: str) -> None:
     dumped = result.model_dump(by_alias=True)
     assert dumped["isError"] is True
     assert [c["text"] for c in dumped["content"]] == ["Refused by policy"]
+
+
+@pytest.mark.asyncio
+async def test_ping_and_an_unsupported_method_leave_the_session_usable(gateway: str) -> None:
+    """A ping is answered, and a method the gateway does not serve is a JSON-RPC
+    error (-32601) with HTTP 200. Before, a ping went unanswered and the method
+    got HTTP 404, which the TypeScript SDK raises as a transport error."""
+    client = create_mcp_http_client(headers={"Authorization": f"Bearer {TOKEN}"})
+    async with (
+        client,
+        streamable_http_client(gateway, http_client=client) as streams,
+        ClientSession(streams[0], streams[1]) as session,
+    ):
+        await session.initialize()
+        await session.send_ping()
+        with pytest.raises(MCPError) as caught:
+            await session.list_resources()
+        assert caught.value.error.code == -32601
+        result = await session.call_tool("test.tool", {})
+    assert result.model_dump(by_alias=True)["isError"] is True  # same session, still working
