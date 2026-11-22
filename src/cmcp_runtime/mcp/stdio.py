@@ -48,6 +48,7 @@ from typing import Any
 
 from cmcp_runtime.errors import ConfigError, UpstreamToolError, UpstreamUnavailable
 from cmcp_runtime.mcp.discovery import DiscoveryError, collect_tools
+from cmcp_runtime.mcp.streamable_http import upstream_is_error
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +265,13 @@ class StdioServer:
         return None
 
     async def call(self, call_id: str, tool_name: str, arguments: dict[str, Any]) -> str:
-        """One JSON-RPC ``tools/call`` over the child's stdin/stdout."""
+        """One JSON-RPC ``tools/call`` over the child's stdin/stdout: its text."""
+        return (await self.call_with_flag(call_id, tool_name, arguments))[0]
+
+    async def call_with_flag(
+        self, call_id: str, tool_name: str, arguments: dict[str, Any]
+    ) -> tuple[str, bool]:
+        """As ``call``, with whether the result reports ``isError: true``."""
         body = await self._request(
             call_id, "tools/call", {"name": tool_name, "arguments": arguments}
         )
@@ -274,7 +281,8 @@ class StdioServer:
                 f"Upstream tool error from {tool_name}: "
                 f"{str(error.get('message', 'unknown'))[:200]}"
             )
-        return _text_content(body.get("result"))
+        result = body.get("result")
+        return _text_content(result), upstream_is_error(result)
 
     async def _request(
         self, call_id: str, method: str, params: dict[str, Any]
