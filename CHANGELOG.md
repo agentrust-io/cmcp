@@ -123,6 +123,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Invalid Request` before dispatch (MCP excludes null; before, `"id": null` ran
   the request). A huge integer id is accepted and never converted to a float.
 
+- **`policy_rule_matched` named no policy.** It held the Cedar engine's summary
+  (`Cedar (cedarpy): allowed`, or the deny's message), though
+  `docs/spec/attestation.md` defines it as the Cedar policy ID that matched. It
+  now names the policies that decided: each one's `@id` annotation, or the id
+  Cedar gives it by position (`policy0`, ...) when it has none, sorted and joined
+  with `+`; `null` when no policy matched (a default deny), as the audit schema
+  describes. A deny on a Cedar evaluation error, which no policy decided, keeps
+  the error as before. Denies that come from no policy (a revoked signing key)
+  keep their reason.
+
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
   leaves a newly sealed key bound to rejected inputs. Port binding happens later
