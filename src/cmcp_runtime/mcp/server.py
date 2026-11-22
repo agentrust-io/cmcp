@@ -1011,6 +1011,8 @@ class MCPServer:
             "id": rpc_id,
             "result": {
                 "content": [{"type": "text", "text": str(result.response)}],
+                # The tool's own failure reaches the agent as MCP reports it.
+                **({"isError": True} if result.upstream_is_error is True else {}),
                 "_cmcp": cmcp_meta,
             },
         })

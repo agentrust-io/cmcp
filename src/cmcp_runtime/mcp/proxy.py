@@ -56,6 +56,7 @@ from cmcp_runtime.mcp.streamable_http import (
     build_request,
     parameter_headers,
     parse_response,
+    upstream_is_error,
 )
 from cmcp_runtime.policy.decisions import audit_value
 from cmcp_runtime.policy.evaluator import PolicyEvaluator
@@ -99,6 +100,9 @@ class CallResult:
     # Annotations from the forbid policies that matched (deny or advisory).
     # Sourced from the hash-pinned policy bundle, safe to reflect to callers.
     advice: dict[str, str] | None = None
+    # The upstream ran the tool and reported that it failed (MCP ``isError``).
+    # Its content is still the response; the caller must see the flag.
+    upstream_is_error: bool = False
 
 
 class _EffectBoundaryState(StrEnum):
@@ -115,6 +119,8 @@ class _CallFinalizationState:
     """Per-invocation facts needed for honest terminal finalization."""
 
     failure_stage: str = "call_entry"
+    # Set when the upstream's result reports ``isError: true``.
+    upstream_is_error: bool = False
     # Session generation observed at call entry, so a response landing after an
     # operator reset is not applied to the successor session.
     reset_count: int | None = None
@@ -1156,7 +1162,10 @@ class CMCPProxy:
             if finalization is not None:
                 finalization.failure_stage = "stdio_server_call"
                 finalization.effect_boundary_state = _EffectBoundaryState.TRANSPORT_MAY_HAVE_STARTED
-            return await server.call(call_id, tool_name, arguments)
+            text, is_error = await server.call_with_flag(call_id, tool_name, arguments)
+            if finalization is not None:
+                finalization.upstream_is_error = is_error
+            return text
 
         client = self._client_for_upstream(entry)
         payload, headers = build_request(
@@ -1219,6 +1228,8 @@ class CMCPProxy:
                 f"{str(error.get('message', 'unknown'))[:200]}"
             )
         result = body.get("result", {})
+        if finalization is not None:
+            finalization.upstream_is_error = upstream_is_error(result)
         content = result.get("content", []) if isinstance(result, dict) else []
         texts = [
             c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text"
@@ -2423,6 +2434,10 @@ class CMCPProxy:
             if injection_detected
             else None
         )
+        if _finalization.upstream_is_error:
+            # The tool ran and reported failure: recorded with the call, so the
+            # audit does not read as a success.
+            injection_detail = {**(injection_detail or {}), "upstream_is_error": True}
         _finalization.failure_stage = "terminal_persistence"
         self._append_call_terminal(
             _finalization,
@@ -2470,4 +2485,5 @@ class CMCPProxy:
             latency_us=latency_us,
             audit_entry_hash=self._audit.chain_tip,
             advice=advisory_advice or None,
+            upstream_is_error=_finalization.upstream_is_error,
         )

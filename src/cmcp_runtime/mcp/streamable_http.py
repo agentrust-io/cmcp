@@ -31,6 +31,13 @@ def _header_value(value: str) -> str:
     return f"=?base64?{encoded}?="
 
 
+def upstream_is_error(result: Any) -> bool:
+    """Whether an MCP tools/call result reports a tool execution error: exactly
+    ``"isError": true``, as the MCP schema types it. Shared by the HTTP and
+    stdio transports, so both read a result alike."""
+    return isinstance(result, dict) and result.get("isError") is True
+
+
 def build_request(
     request_id: str,
     method: str,
