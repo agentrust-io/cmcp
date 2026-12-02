@@ -769,8 +769,7 @@ def verify_audit_bundle(
                     ensure_ascii=True,
                 ).encode()
                 sig_b64 = ev.get("signature", "")
-                pad = 4 - (len(sig_b64) % 4)
-                sig = base64.urlsafe_b64decode(sig_b64 + ("=" * pad if pad != 4 else ""))
+                sig = _canonical_b64url_decode(sig_b64)
                 pub.verify(sig, signing_input)
             except InvalidSignature:
                 failures.append(
@@ -880,12 +879,10 @@ def verify_audit_bundle(
             failures.append("claim has no confirmation key to check bundle_signature against")
         else:
             try:
-                pad = 4 - (len(x_b64) % 4)
                 pub = Ed25519PublicKey.from_public_bytes(
-                    base64.urlsafe_b64decode(x_b64 + ("=" * pad if pad != 4 else ""))
+                    _canonical_b64url_decode(x_b64)
                 )
-                pad = 4 - (len(sig_b64) % 4)
-                sig = base64.urlsafe_b64decode(sig_b64 + ("=" * pad if pad != 4 else ""))
+                sig = _canonical_b64url_decode(sig_b64)
                 digest = hashlib.sha256(
                     json.dumps(
                         entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True
