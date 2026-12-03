@@ -5,3 +5,10 @@ mkdocs-llmstxt>=0.5.1,<1.0
 pymdown-extensions>=11.0.2
 mkdocstrings[python]>=1.0.8
 griffe>=2.4.1
+# Not used directly: mkdocs-llmstxt and markdownify reach it through beautifulsoup4.
+# 4.0 is the first release without GHSA-mmhr-3c5m-f64f, GHSA-7g44-g9rc-x53w and
+# GHSA-6655-6qjp-jx7x, and every fixed release needs Python >=3.11.5, so the lock
+# is compiled for 3.11.5 rather than 3.11:
+#   uv pip compile requirements-docs.txt --generate-hashes --universal \
+#     --python-version 3.11.5 -o requirements/docs.txt
+soupsieve>=4.0
