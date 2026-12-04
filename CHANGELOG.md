@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The startup enforcement override is applied before attestation and manifest
+  checks.** `cmcp start --enforcement` now uses the effective mode for gateway
+  measurement, signed Agent Manifest binding, and the running policy. For
+  measured or sealed deployments, put the final mode in YAML before running
+  `cmcp measure` or key administration commands, then update approved digests
+  through the normal deployment process.
 - **Production could start on a software-only report from a hardware
   provider.** Detection refused `provider: software-only` outside dev mode, but a
   TPM read through tpm2-pytss could still return a report downgraded to
