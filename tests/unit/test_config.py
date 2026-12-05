@@ -94,6 +94,18 @@ def test_invalid_validity_seconds(config_file):
         load_config(path)
 
 
+@pytest.mark.parametrize("key", ["window_seconds", "min_calls"])
+def test_kill_switch_values_fit_in_a_claim(config_file, key):
+    """Signed claims carry these, so a value a claim cannot hold is refused at
+    startup rather than failing every session close."""
+    for bad in ("0", "true", str(2**53)):
+        path = config_file(f"kill_switch:\n  {key}: {bad}\n")
+        with pytest.raises(ConfigError, match=key):
+            load_config(path)
+    cfg = load_config(config_file(f"kill_switch:\n  {key}: {2**53 - 1}\n"))
+    assert getattr(cfg.kill_switch, key) == 2**53 - 1
+
+
 def test_unknown_key_raises(config_file):
     """CONF-001: unknown config keys must fail closed, not silently ignore."""
     path = config_file("unknown_key: value\n")
