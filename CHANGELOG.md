@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- **Catalog hashes, definition hashes, and TRACE Claim signatures now use RFC 8785 (JCS) canonical UTF-8 bytes (#837).** Earlier releases hashed and signed `json.dumps(..., sort_keys=True, ensure_ascii=True)`. An existing `definition_hash`, `CMCP_CATALOG_HASH` / `tool_catalog.hash`, or signed TRACE Claim containing non-ASCII text, floating-point or scientific-notation numbers normalized differently by RFC 8785, or object keys whose UTF-16 code-unit order differs from Unicode code-point order produces a different digest. Upgrade in this order, following the [upgrade sequence](docs/spec/attestation.md#upgrade-sequence-across-the-rfc-8785-jcs-transition) in [`docs/spec/attestation.md` §5.4](docs/spec/attestation.md#54-catalog-update-procedure):
+- **Catalog hashes and definition hashes now use RFC 8785 (JCS) canonical UTF-8 bytes (#837).** Earlier releases hashed and signed `json.dumps(..., sort_keys=True, ensure_ascii=True)`. An existing `definition_hash` or `CMCP_CATALOG_HASH` / `tool_catalog.hash` containing non-ASCII text, floating-point or scientific-notation numbers normalized differently by RFC 8785, or object keys whose UTF-16 code-unit order differs from Unicode code-point order produces a different digest. Upgrade in this order, following the [upgrade sequence](docs/spec/attestation.md#upgrade-sequence-across-the-rfc-8785-jcs-transition) in [`docs/spec/attestation.md` §5.4](docs/spec/attestation.md#54-catalog-update-procedure):
   1. Recompute the stored `definition_hash` of every affected catalog entry, including entries whose `approved_definition` is unchanged. A legacy stored hash on an unchanged non-ASCII definition fails `load_catalog` with `definition_hash mismatch`.
   2. Only then recompute the catalog hash and update `CMCP_CATALOG_HASH` / `tool_catalog.hash`. The catalog hash covers the stored `definition_hash` fields, so a pin computed before step 1 is stale.
-  3. Separately, reissue and re-sign affected TRACE Claims. Repinning the catalog updates only the tool catalog and cannot change claims that were already signed; those must be re-emitted and re-signed under RFC 8785.
+
+  TRACE Claims move to RFC 8785 as `cmcp_version` 1.1 (see Changed). The verifier picks the canonical form from the signed version, so claims already signed as 1.0 keep verifying and need no reissue.
 
   In addition, the `rfc8785` serializer enforces the I-JSON safe-integer limit (`±(2^53 - 1)`); catalogs containing integers of `2^53` or more (such as `"maximum": 9223372036854775807`) are now refused with `ConfigError` at load time.
 
@@ -32,6 +33,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cmcp key reseal` and `cmcp key rotate` manage the sealed key.
 - A `tpm` extra for tpm2-pytss. On Linux, CI's test job installs it and runs the
   TPM tier against swtpm.
+
+### Changed
+
+- **Claims are signed over RFC 8785 (JCS) and carry only observed TRACE fields
+  (`cmcp_version` 1.1).** 1.0 signed sorted-key JSON with ASCII escapes, so a
+  genuine claim with a non-ASCII tool name, or a whole-number float such as
+  `deny_rate_threshold: 1.0`, failed any verifier that rebuilt the signed bytes
+  with RFC 8785.
+  1.0 also failed TRACE Level 0: it had no `appraisal`, and its `trace` block held
+  `tool_transcript.entries`, which TRACE does not define. A 1.1 claim:
+  - adds `trace.appraisal` with status `none` (the gateway appraises nothing);
+  - adds `trace.build_provenance` (SLSA level 0, the measured code digest) only
+    when the gateway measured itself;
+  - never fills `trace.model`, which the gateway does not observe;
+  - lists each left-out required TRACE field in `gateway.trace_omitted`;
+  - moves the per-call entries to `gateway.transcript_entries`.
+
+  `prev_claim_hash` is now JCS too. `cmcp_verify` picks the canonical form from
+  the signed `cmcp_version`, so 1.0 claims still verify. Consumers reading
+  `trace.tool_transcript.entries` from new claims must read
+  `gateway.transcript_entries`. Verifiers from earlier releases refuse a 1.1
+  claim as `CLAIM_MALFORMED`, since they forbid the new fields, so upgrade
+  verifiers before gateways. While `model` is omitted a 1.1 claim is still not a
+  complete TRACE record; `trace_omitted` says so, `cmcp_verify` returns it on
+  its result and `cmcp verify` prints it. `cmcp_version` is required: a claim
+  without one is malformed rather than read as either version. A 1.1 claim
+  without an RFC 8785 form, such as one carrying an integer beyond 2^53 - 1, is
+  `CLAIM_MALFORMED`; before, verifying one raised. `trace_omitted` is a set,
+  explicit `null` for a 1.1 member is refused, and the JSON Schema now enforces
+  both, the exact omitted fields, and the JCS integer range. The schema also
+  gains the `azure-cvm-sev-snp` platform the runtime already emits.
+
+  The model and the schema now accept the same claims, for 1.0 as for 1.1: the
+  claim models validate strictly (before, `true` passed as a count and `"1"` as
+  a number), integer members such as counts stay within ±(2^53 - 1) (in a 1.1
+  claim every integer does, free-form evidence included; 1.0 free-form evidence
+  is not bounded, since its sorted-key form holds any integer), `null` is
+  refused outside `cross_boundary_events`, `signature`, `catalog_exceptions`
+  and `catalog.drift_detected` are required, and the schema requires
+  `gateway_version`, `sequence_number` and `cnf.jwk.crv`/`x`, which the model
+  always did. cMCP's producer dumped typed models with absent members left out,
+  so its claims met the type, `null` and required-member rules. Its integers
+  did not always: a configured `kill_switch.window_seconds` or
+  `kill_switch.min_calls` above 2^53 - 1 was signed as is, and such a claim is
+  now refused. The config now refuses those values, and `true`, at startup,
+  rather than letting every session close fail on a claim it cannot sign. Both
+  canonical forms refuse a `cmcp_version` other than 1.0 or 1.1 (a receipt,
+  which has none, keeps the 1.0 form), and `verify_kill_switch_refusal` reports
+  such a claim instead of raising.
+
+  The verifiers take native Python objects, so a claim must be a JSON document:
+  a container that contains itself, nesting deeper than 64 levels, a member name
+  that is not a string, or a value JSON cannot hold (such as `bytes`, a `set`,
+  `NaN` or `Infinity`, which the model let through in free-form evidence) is
+  refused as `CLAIM_MALFORMED` by `verify_trace_claim` before the schema is
+  credited, and reported as an error by `verify_kill_switch_refusal`; before,
+  each could raise, and a 1.0 claim signed over `NaN` verified. cMCP's 1.0
+  producer could sign `NaN` or `Infinity` placed in free-form evidence; such a
+  claim was not interoperable JSON, and is now refused. A container
+  shared by several members is still accepted, but more than 10,000 values
+  repeated through shared containers are refused, since the JSON form repeats
+  them and `[x, x]` nested 40 deep is 2^41 values. A tuple is read as the array
+  it serializes to. Both 1.0 serializers now refuse `NaN` and `Infinity`.
+  `cmcp verify` reads claim and audit bundle files as strict JSON: a repeated
+  object member, `NaN`, `Infinity` or a number that overflows is refused, since
+  two parsers could read such a file differently.
 
 ### Fixed
 
