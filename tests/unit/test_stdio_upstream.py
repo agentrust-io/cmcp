@@ -167,6 +167,33 @@ async def test_round_trip(tmp_path) -> None:
         await server.close()
 
 
+FAILING_SERVER = """
+    import json, sys
+    for line in sys.stdin:
+        req = json.loads(line)
+        broken = req["params"]["name"] == "broken"
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "it failed" if broken else "fine"}],
+                       **({"isError": True} if broken else {})},
+        }) + "\\n")
+        sys.stdout.flush()
+"""
+
+
+async def test_a_tool_that_reports_failure_is_flagged(tmp_path) -> None:
+    script = _script(tmp_path, FAILING_SERVER)
+    server = StdioServer(_spawn_for(script, None), allow_unmeasured=True)
+    await server.start()
+    try:
+        assert await server.call_with_flag("c1", "broken", {}) == ("it failed", True)
+        assert await server.call_with_flag("c2", "fine", {}) == ("fine", False)
+        assert await server.call("c3", "broken", {}) == "it failed"  # text as before
+    finally:
+        await server.close()
+
+
 async def test_response_over_the_asyncio_default_limit_still_round_trips(tmp_path) -> None:
     """A 200 KiB response is ordinary, and must not depend on asyncio's default.
 
