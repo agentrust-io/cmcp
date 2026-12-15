@@ -19,6 +19,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `server.next_tls_fingerprints` in the catalog: up to four backup pins the
+  gateway accepts as well as `tls_fingerprint`, so a planned key rotation needs
+  no catalog change when the server switches keys. See
+  `docs/tutorials/tls-pinning.md`.
+
+- `cmcp catalog generate` builds `catalog.json` from what your MCP servers
+  advertise, asking them the way the gateway does, with the operator's
+  decisions (compliance domain, sensitivity, BAA, exclusions, per-tool
+  overrides) from a servers file. It pins the TLS key (or, with `cert-pinned`,
+  the certificate) or stdio binary each server presented, or verifies an
+  expected one, with backup pins for a key rotation; prints every tool it adds;
+  writes only what the gateway's loader accepts; and never overwrites a catalog
+  without `--replace`, which keeps the approval of unchanged entries.
+  `--interactive` confirms each server and each tool. `cmcp catalog check`
+  compares a catalog with what its servers advertise now and exits 1 on any
+  difference, for CI, including a server that now presents its backup pin
+  (`rotated`). `cmcp catalog pin` prints the pins of a certificate, certificate
+  request or public key. See `docs/tutorials/tool-catalog-authoring.md`.
+
 - **A sealed TRACE signing key on the TPM tier (#462), off by default.** With
   `attestation.seal_signing_key` and `provider: tpm`, the signing key survives
   restarts, sealed under `TPM2_PolicyNV` over a gate NV index (`0x01500433`)
@@ -122,6 +141,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or an integer: `"id": null` and fractional ids are refused with 400
   `Invalid Request` before dispatch (MCP excludes null; before, `"id": null` ran
   the request). A huge integer id is accepted and never converted to a float.
+
+- **`rotation_mode: key-pinned` now pins the key.** The gateway always pinned
+  the whole certificate, whatever `rotation_mode` said, so the default
+  `key-pinned` broke at every renewal although `docs/spec/tool-identity.md`
+  promised it would not. `key-pinned` now hashes the certificate's public key
+  (SubjectPublicKeyInfo, RFC 7469 `pin-sha256`) and `cert-pinned` the
+  certificate. A key-pinned entry that holds a certificate fingerprint is still
+  accepted, with a warning giving the key pin to use; replace it before the
+  server's next renewal.
 
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
