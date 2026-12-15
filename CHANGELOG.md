@@ -220,6 +220,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a refused or failed `tools/call` is now an MCP tool execution
+  error, not an HTTP 403. MCP clients raise any non-2xx status on the MCP
+  endpoint as a broken connection, so agents saw a transport failure where the
+  gateway had refused a call, and the stdio bridge reduced it to "cMCP gateway
+  returned HTTP 403". A policy deny, a kill-switch refusal, a response refused
+  after inspection, an upstream failure (was 502) and a gateway that cannot
+  serve calls (was 503) now return HTTP 200 with `result.isError: true`, a
+  short text such as `Refused by policy`, and `error_code`, `call_id`,
+  `audit_entry_hash`, `advice` and `receipt` under `result._cmcp`, where a
+  successful call carries its metadata. An unknown tool (`TOOL_NOT_IN_CATALOG`,
+  code `-32602`), invalid params and an internal fault (`TEE_FAULT`, code
+  `-32603`) stay JSON-RPC errors, sent with HTTP 200. Clients that read
+  `error.data` from a deny read `result._cmcp` instead. See
+  `docs/spec/error-codes.md`. `KILL_SWITCH_TRIPPED` is now in the registry.
+- **Breaking:** a refusal the agent can act on now carries its own registered
+  code: `RESPONSE_SIZE_EXCEEDED` (was `POLICY_DENY`), `ATTESTATION_STALE`, and
+  `CATALOG_DRIFT_DETECTED` (was the unregistered `CATALOG_DRIFT`). An upstream
+  failure carries `UPSTREAM_UNAVAILABLE` or `UPSTREAM_TOOL_ERROR`, now
+  registered, and never any other text. A refusal from Cedar or from response
+  inspection stays `POLICY_DENY`, so a prompt-injected agent does not learn what
+  stopped it. An unknown tool is recognised by the proxy's exact reason, so a
+  policy reason that mentions a catalog is no longer reported as an unknown tool.
+  The registry now says which codes are sent, which are recorded in the audit
+  chain only, and which are reserved.
+- The MCP endpoint answers `ping`, and an unknown method is a JSON-RPC error
+  (`-32601`) with HTTP 200 instead of HTTP 404. MCP clients raise a non-2xx
+  status as a transport error: the TypeScript SDK failed `ping` and reported an
+  unsupported method as a `StreamableHTTPError` rather than "Method not found".
 - **Breaking:** an Agent Manifest binding now requires issuer key
   authorization (Agent Manifest spec §5.3.3). The trust anchor at
   `agent_manifest.trust_anchor_path` carries an `issuers` list of SPIFFE URIs

@@ -118,7 +118,8 @@ async def test_http_execution_identity_validation(metadata, allowed, reason, aud
             "params": {"name": "billing.charge", "arguments": {"amount": 100},
                        "_cmcp": metadata},
         })
-    assert response.status_code == (200 if allowed else 403)
+    assert response.status_code == 200
+    assert response.json()["result"].get("isError", False) is (not allowed)
     assert proxy._forward_to_upstream.await_count == int(allowed)
     assert len(_tool_entries(chain)) == 1
     assert _tool_entries(chain)[0].execution_id == audit_id

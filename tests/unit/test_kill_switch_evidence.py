@@ -50,8 +50,8 @@ async def _operator_trip(server, client) -> dict:
 
 async def _refusal(client) -> dict:
     resp = await client.post("/mcp", json=_tool_call_body("refused"), headers=_bearer())
-    assert resp.status_code == 403
-    return resp.json()["error"]["data"]["receipt"]
+    assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+    return resp.json()["result"]["_cmcp"]["receipt"]
 
 
 # ── The claim records the armed switch ──────────────────────────────────────

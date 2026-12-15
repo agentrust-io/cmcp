@@ -14,7 +14,7 @@ attestation:
   # Use software-only only with CMCP_DEV_MODE=1.
   provider: auto
 
-  # enforcing: policy denies block the tool call and return HTTP 403.
+  # enforcing: policy denies block the tool call and return a POLICY_DENY tool error.
   # advisory: policy denies are logged but the call is forwarded.
   # silent: like advisory but without operational log lines. The hash-chained
   #   audit log still records every would-have-denied decision -- silent
@@ -171,7 +171,7 @@ The enforcement mode decides what happens when your policy says no to a tool cal
 
 | Mode | Behavior | Use case |
 |------|----------|----------|
-| `enforcing` | Policy denies block the tool call. The runtime returns HTTP 403 and a structured error to the agent. The call is not forwarded to the upstream server. | Production. Default for new deployments. |
+| `enforcing` | Policy denies block the tool call. The runtime returns a tool error (`isError: true`, `POLICY_DENY` in `_cmcp.error_code`) to the agent. The call is not forwarded to the upstream server. | Production. Default for new deployments. |
 | `advisory` | Policy denies are logged in the audit chain but the call is forwarded. The TRACE Claim records the deny. No tool call is blocked. | Policy testing, migration from existing runtime. Safe for first run with an untuned policy. |
 | `silent` | Policy is evaluated, the call is forwarded, and **the audit chain still records every would-have-denied decision** (as `advisory_deny`, visible in the TRACE Claim's call summary). The only difference from `advisory` is that no operational log lines are emitted. Silent quiets logs, never the evidence. | Measuring policy impact before rollout without operational log noise. The tamper-evident record remains complete, so post-hoc review stays possible. |
 
