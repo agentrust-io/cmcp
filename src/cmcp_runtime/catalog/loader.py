@@ -44,6 +44,8 @@ class ServerIdentity:
     transport: str  # "streamable-http", legacy "http-sse", or "stdio"
     rotation_mode: str  # "key-pinned" (default) or "cert-pinned"
     spawn: StdioSpawn | None = None
+    #: Backup pins, accepted as well as tls_fingerprint (a planned key rotation).
+    next_tls_fingerprints: tuple[str, ...] = ()
     provenance_record_path: str | None = None
     publisher_jwk: dict[str, Any] | None = None
     """How to start a stdio server. Present only when transport is "stdio".
@@ -349,6 +351,10 @@ def load_catalog(
             raise ConfigError(
                 f"Catalog entry '{tool_name}': publisher_jwk must not contain private key material"
             )
+        if raw_server.get("tls_fingerprint") in raw_server.get("next_tls_fingerprints", ()):
+            raise ConfigError(
+                f"Catalog entry '{tool_name}': next_tls_fingerprints repeats tls_fingerprint"
+            )
         server = ServerIdentity(
             display_name=raw_server["display_name"],
             # Empty rather than absent for a stdio server: it has no endpoint,
@@ -358,6 +364,7 @@ def load_catalog(
             spiffe_id=raw_server.get("spiffe_id"),
             transport=raw_server.get("transport", "http-sse"),
             rotation_mode=raw_server.get("rotation_mode", "key-pinned"),
+            next_tls_fingerprints=tuple(raw_server.get("next_tls_fingerprints", ())),
             spawn=spawn,
             provenance_record_path=(raw_server.get("provenance") or {}).get("record_path"),
             publisher_jwk=publisher_jwk,
