@@ -67,7 +67,7 @@ An HTTPS server's public key is pinned (`rotation_mode: key-pinned`, the default
 cmcp catalog check --catalog catalog.json --servers servers.yaml
 ```
 
-It asks each server again, with the catalog's pins enforced, and exits 1 if a tool changed, was withdrawn or is new, or if a server is not the one pinned or cannot be reached. Pass `--servers` so tools you excluded on purpose are not reported as new.
+It first loads the catalog as the gateway does (a catalog the gateway would refuse, such as one whose `definition_hash` no longer matches its definition, is reported before any server is asked; pass `--config` for your deployment's added sensitivity levels and compliance domains). It then asks each server again, with the catalog's pins enforced, and exits 1 if a tool changed (judged as the gateway judges drift: the approved definition against what the server advertises), was withdrawn or is new, or if a server is not the one pinned or cannot be reached. Pass `--servers` so tools you excluded on purpose are not reported as new.
 
 Tool names must be lower case (see `tool_name` below); a server's upper-case tool is left out and reported.
 

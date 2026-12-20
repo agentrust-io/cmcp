@@ -578,15 +578,21 @@ def catalog_check(catalog_path: str, servers: str | None, config: str | None) ->
     import asyncio
 
     from cmcp_runtime.catalog.generate import check, load_servers_file
+    from cmcp_runtime.catalog.loader import load_catalog
     from cmcp_runtime.errors import CMCPError
 
     try:
-        specs = load_servers_file(servers, **_vocabulary(config)) if servers else None
+        vocabulary = _vocabulary(config)
+        specs = load_servers_file(servers, **vocabulary) if servers else None
+        # Refused as the gateway would refuse it, before any server is asked.
+        load_catalog(
+            catalog_path,
+            extra_sensitivity_levels=vocabulary.get("extra_sensitivity_levels", frozenset()),
+            extra_compliance_domains=vocabulary.get("extra_compliance_domains", frozenset()),
+        )
         with open(catalog_path, encoding="utf-8") as handle:
             entries = json.load(handle)
-        if not isinstance(entries, list):
-            raise ValueError("a catalog is a JSON list of entries")
-        differences = asyncio.run(check(entries, specs))
+        differences = asyncio.run(check(entries, specs, **vocabulary))
     except (CMCPError, ValueError, OSError, KeyError, TypeError) as exc:
         raise click.ClickException(f"cannot check {catalog_path}: {exc}") from exc
     for d in differences:

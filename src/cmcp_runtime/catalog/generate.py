@@ -53,7 +53,13 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
-from cmcp_runtime.catalog.loader import _compute_definition_hash, load_catalog
+from cmcp_runtime.catalog.loader import (
+    _compute_definition_hash,
+    advertised_definition_digest,
+    approved_definition_digest,
+    catalog_from_entries,
+    load_catalog,
+)
 from cmcp_runtime.errors import CMCPError, ConfigError
 from cmcp_runtime.mcp import tls_pinning
 from cmcp_runtime.mcp.bounded_http import (
@@ -199,14 +205,18 @@ def _server_spec(
     if (
         not isinstance(next_pins, list)
         or len(next_pins) > 4
-        or len(set(next_pins)) != len(next_pins)
         or not all(isinstance(p, str) and tls_pinning.FINGERPRINT_PATTERN.match(p) for p in next_pins)
+        # Distinct as the gateway compares pins: base64 padding is not a new key.
+        or len({tls_pinning.pin_key(p) for p in next_pins}) != len(next_pins)
     ):
         raise CatalogGenerationError(
             f"{where}.next_tls_fingerprints must be up to 4 distinct SHA256:<base64> pins"
         )
-    if fingerprint is not None and fingerprint in next_pins:
+    if fingerprint is not None and tls_pinning.pin_key(fingerprint) in {
+            tls_pinning.pin_key(p) for p in next_pins}:
         raise CatalogGenerationError(f"{where}.next_tls_fingerprints repeats tls_fingerprint")
+    if next_pins and url is not None and urlsplit(url).scheme != "https":
+        raise CatalogGenerationError(f"{where}: plain http cannot be pinned, so it has no backup pins")
     if command is not None and (raw.get("rotation_mode") or next_pins or fingerprint):
         raise CatalogGenerationError(f"{where}: a stdio server has no TLS pin")
     digest = text("binary_digest")
@@ -606,14 +616,29 @@ class Difference:
 
 
 async def check(
-    entries: list[dict[str, Any]], specs: list[ServerSpec] | None = None
+    entries: list[dict[str, Any]],
+    specs: list[ServerSpec] | None = None,
+    *,
+    extra_sensitivity_levels: frozenset[str] = frozenset(),
+    extra_compliance_domains: frozenset[str] = frozenset(),
 ) -> list[Difference]:
     """What the servers in a catalog advertise now, compared with it. Each server
     is asked with its catalog pin enforced.
 
+    The catalog is validated first, as the gateway loads it (a stale
+    definition_hash, say, is refused before any server is asked), and a tool's
+    drift is judged as the gateway judges it: its approved definition's digest
+    against what the server advertises (approved_definition_digest,
+    advertised_definition_digest).
+
     A tool cMCP cannot serve (an upper-case name) is never reported as new, nor
     is one the servers file *specs* excludes: both were left out on purpose.
     """
+    catalog = catalog_from_entries(
+        entries,
+        extra_sensitivity_levels=extra_sensitivity_levels,
+        extra_compliance_domains=extra_compliance_domains,
+    )
     excluded = {spec.label: spec.exclude for spec in specs or []}
     by_server: dict[str, tuple[ServerSpec, list[dict[str, Any]]]] = {}
     for entry in entries:
@@ -647,8 +672,9 @@ async def check(
             if tool is None:
                 differences.append(Difference(entry["tool_name"], "withdrawn", label))
                 continue
-            now = _entry(observed, tool, entry["approved_by"], entry["added_at"])
-            if now["definition_hash"] != entry["definition_hash"]:
+            approved_definition = catalog.entries[entry["tool_name"]].approved_definition
+            if approved_definition_digest(approved_definition) != advertised_definition_digest(
+                    tool):
                 differences.append(Difference(entry["tool_name"], "changed", label))
         for name in sorted(str(n) for n in advertised):
             if _catalogable(name) and name not in excluded.get(label, ()):

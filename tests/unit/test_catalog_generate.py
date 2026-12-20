@@ -454,6 +454,78 @@ async def test_check_reports_changed_withdrawn_and_new_tools(tools_server):
                      ("new", "weather.radar")}
 
 
+async def test_check_agrees_with_the_gateway_on_a_definition_with_no_output_schema(
+        tools_server, tmp_path):
+    """The catalog may leave output_schema out; so may the server. Neither is drift,
+    for check as for the gateway."""
+    from cmcp_runtime.catalog.loader import _compute_definition_hash
+    from tests.unit.test_mcp_proxy import _make_proxy
+
+    url, handler = tools_server
+    entries = await _generate(_spec(url))
+    [history] = [e for e in entries if e["tool_name"] == "weather.history"]
+    assert "outputSchema" not in HISTORY
+    del history["approved_definition"]["output_schema"]
+    history["definition_hash"] = _compute_definition_hash(history["approved_definition"])
+    assert await check(entries) == []
+    path = tmp_path / "catalog.json"
+    path.write_text(json.dumps(entries))
+    proxy, _, _ = _make_proxy(catalog=load_catalog(str(path)))
+    assert await proxy._check_upstream_drift(load_catalog(str(path)).entries["weather.history"]) \
+        is False
+
+
+async def test_check_refuses_a_catalog_the_gateway_would_before_asking_a_server(tools_server):
+    from cmcp_runtime.errors import ConfigError
+
+    entries = await _generate(_spec(tools_server[0]))
+    entries[0]["approved_definition"]["description"] = "Edited, hash left stale"
+    for entry in entries:  # nothing would answer: it must not get that far
+        entry["server"]["url"] = "http://127.0.0.1:9/mcp"
+    with pytest.raises(ConfigError, match="definition_hash mismatch"):
+        await check(entries)
+
+
+async def test_an_approved_definition_edited_with_its_hash_is_drift(tools_server):
+    from cmcp_runtime.catalog.loader import _compute_definition_hash
+
+    entries = await _generate(_spec(tools_server[0]))
+    [weather] = [e for e in entries if e["tool_name"] == "weather.get"]
+    weather["approved_definition"]["description"] = "Edited in the catalog only"
+    weather["definition_hash"] = _compute_definition_hash(weather["approved_definition"])
+    assert [(d.change, d.tool_name) for d in await check(entries)] == [("changed", "weather.get")]
+
+
+def test_cli_check_refuses_a_stale_hash_and_uses_the_configs_vocabulary(tmp_path, monkeypatch):
+    path = tmp_path / "catalog.json"
+    entry = {"tool_name": "x.y", "server": {"display_name": "X", "url": "http://127.0.0.1:9/mcp",
+                                           "tls_fingerprint": tls_pinning.PLACEHOLDER_FINGERPRINT,
+                                           "transport": "streamable-http"},
+             "approved_definition": {"description": "d", "input_schema": {}},
+             "definition_hash": "sha256:" + "0" * 64, "compliance_domain": "internal",
+             "requires_baa": False, "sensitivity_level": "public",
+             "added_at": "2026-01-01T00:00:00Z", "approved_by": "t"}
+    path.write_text(json.dumps([entry]))
+    done = CliRunner().invoke(cli, ["catalog", "check", "--catalog", str(path)])
+    assert done.exit_code == 1 and "definition_hash mismatch" in done.output
+    # A compliance domain only the deployment's config adds: validated with it.
+    from cmcp_runtime import cli as cli_module
+    from cmcp_runtime.catalog.loader import _compute_definition_hash
+
+    entry["compliance_domain"] = "lab-only"
+    entry["definition_hash"] = _compute_definition_hash(entry["approved_definition"])
+    path.write_text(json.dumps([entry]))
+    config = tmp_path / "cmcp-config.yaml"
+    config.write_text("unused: by the stub\n")
+    plain = CliRunner().invoke(cli, ["catalog", "check", "--catalog", str(path)])
+    assert plain.exit_code == 1 and "compliance_domain" in plain.output
+    monkeypatch.setattr(cli_module, "_vocabulary", lambda given: {
+        "extra_compliance_domains": frozenset({"lab-only"})} if given else {})
+    added = CliRunner().invoke(cli, ["catalog", "check", "--catalog", str(path),
+                                     "--config", str(config)])
+    assert added.exit_code == 1 and "unreachable" in added.output  # validated, then asked
+
+
 async def test_check_reports_a_server_that_is_not_the_one_pinned(tls_server, stdio_script):
     entries = await _generate(_spec(tls_server[0]), _stdio(stdio_script))
     tampered = copy.deepcopy(entries)
@@ -527,7 +599,7 @@ def test_cli_check_refuses_what_is_not_a_catalog(tmp_path):
     path = tmp_path / "catalog.json"
     path.write_text('{"not": "a list"}')
     done = CliRunner().invoke(cli, ["catalog", "check", "--catalog", str(path)])
-    assert done.exit_code == 1 and "JSON list" in done.output
+    assert done.exit_code == 1 and "JSON array" in done.output
 
 
 async def test_the_listing_is_pinned_to_the_certificate_that_was_fingerprinted(
@@ -623,12 +695,26 @@ async def test_check_reports_a_legacy_pin_and_still_compares_tools(tls_server, t
          "next_tls_fingerprints must be"),
         ("    tls_fingerprint: SHA256:" + "C" * 43 + "=\n    next_tls_fingerprints: [SHA256:"
          + "C" * 43 + "=]\n", "repeats tls_fingerprint"),
+        # The same pins, apart only in base64 padding: as the gateway compares them.
+        ("    tls_fingerprint: SHA256:" + "C" * 43 + "\n    next_tls_fingerprints: [SHA256:"
+         + "C" * 43 + "=]\n", "repeats tls_fingerprint"),
+        ("    next_tls_fingerprints: [SHA256:" + "D" * 43 + "=, SHA256:" + "D" * 43 + "]\n",
+         "next_tls_fingerprints must be"),
     ],
 )
 def test_bad_pin_settings_are_refused(tmp_path, extra, message):
     path = tmp_path / "servers.yaml"
     path.write_text(GOOD.replace("    exclude: [weather.debug]\n", extra + "    exclude: [weather.debug]\n"))
     with pytest.raises(CatalogGenerationError, match=message):
+        load_servers_file(path)
+
+
+def test_plain_http_takes_no_backup_pins(tmp_path):
+    path = tmp_path / "servers.yaml"
+    path.write_text(GOOD.replace("url: https://weather.example.com/mcp\n",
+                                 "url: http://weather.example.com/mcp\n    next_tls_fingerprints: "
+                                 "[SHA256:" + "D" * 43 + "=]\n"))
+    with pytest.raises(CatalogGenerationError, match="plain http cannot be pinned"):
         load_servers_file(path)
 
 
