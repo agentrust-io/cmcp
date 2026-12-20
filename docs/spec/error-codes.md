@@ -11,7 +11,16 @@ MCP separates two kinds of failure, and cMCP follows it. Both are sent with HTTP
 - **The call was refused or failed** (policy deny, the kill switch, a response refused after inspection, an upstream failure, a gateway that cannot serve calls): a tool execution error. The result has `isError: true` and a short text for the model, such as `Refused by policy`; the internal reason is never included (INJECT-003). The `error_code`, `call_id`, `audit_entry_hash`, and any `advice` or `receipt` are under `result._cmcp`, where a successful call carries its metadata.
 - **The request itself was wrong** (an unknown tool, invalid params) or the gateway faulted: a JSON-RPC error, `-32602` or `-32603`, with the `error_code` in `error.data`.
 
-In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes.
+In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes. What each refusal carries:
+
+| refused because | shape | carries |
+|---|---|---|
+| policy, inspection, an upstream failure, a gateway that cannot serve calls | tool error, `result._cmcp` | `error_code`, `call_id`, `session_id` when there is a session, `audit_entry_hash` when the call was audited, `advice` when the policy bundle gives some |
+| the kill switch (`KILL_SWITCH_TRIPPED`) | tool error, `result._cmcp` | `error_code`, `call_id`, `agent_id`, and `receipt` (the signed refusal receipt) when there is a session; no `audit_entry_hash`: the call is refused before it is audited, and the receipt is its evidence |
+| an unknown tool (`TOOL_NOT_IN_CATALOG`) | JSON-RPC error `-32602` | `error.data`: `error_code`, `call_id` |
+| malformed params (`MCP_INVALID_PARAMS`) | JSON-RPC error `-32602` | `error.data`: `error_code` only; the call is refused before it exists, so there is no `call_id` |
+| a gateway fault (`TEE_FAULT`) | JSON-RPC error `-32603` | `error.data`: `error_code`, `call_id` |
+| a malformed request (`MCP_INVALID_REQUEST`) | JSON-RPC error `-32600`, HTTP 400 | `error.data`: `error_code` |
 
 Which code a refusal carries is deliberate. A refusal the agent can act on, and that tells it nothing it does not already know, carries its own code: `RESPONSE_SIZE_EXCEEDED`, `ATTESTATION_STALE`, `CATALOG_DRIFT_DETECTED`, `UPSTREAM_UNAVAILABLE`, `UPSTREAM_TOOL_ERROR`, `KILL_SWITCH_TRIPPED`, and `TOOL_NOT_IN_CATALOG`. Every other refusal is sent as `POLICY_DENY`: a Cedar decision, and a response stopped by inspection, whose specific code (`RESPONSE_INJECTION_DETECTED`, `RESPONSE_SCHEMA_VIOLATION_STRICT`) is recorded in the audit chain only ("audit only" in the table). A prompt-injected agent must not learn what caught it. "Reserved, not sent" marks a code defined for a refusal that cMCP reports in another way today: a refusal for session sensitivity comes from the Cedar policy, as `POLICY_DENY`.
 
@@ -41,6 +50,7 @@ Which code a refusal carries is deliberate. A refusal the agent can act on, and 
 | `UPSTREAM_TOOL_ERROR` | 200, tool error | WARN | The upstream MCP server answered the call with an error; also sent for any other upstream failure | [failure-modes.md](failure-modes.md) |
 | `MCP_PARSE_FAILURE` | 400 | WARN | Incoming MCP JSON-RPC message failed to parse | [failure-modes.md FM-5](failure-modes.md) |
 | `MCP_INVALID_REQUEST` | 400 | WARN | Parsed JSON is not a valid JSON-RPC request shape | [failure-modes.md FM-5](failure-modes.md) |
+| `MCP_INVALID_PARAMS` | 200, JSON-RPC error -32602 | WARN | A `tools/call` whose `name` is not a string, whose `arguments` are not an object, or whose arguments exceed the depth, key-count or string-length caps | [failure-modes.md FM-5](failure-modes.md) |
 | `RESPONSE_SIZE_EXCEEDED` | 200, tool error | WARN | Tool response exceeds `max_response_size_bytes` | [response-inspection.md Stage 1](response-inspection.md) |
 | `RESPONSE_INJECTION_DETECTED` | audit only; sent as `POLICY_DENY` | ERROR | Response inspection detected indirect injection pattern | [response-inspection.md Stage 4](response-inspection.md) |
 | `RESPONSE_SCHEMA_VIOLATION_STRICT` | audit only; sent as `POLICY_DENY` | WARN | Tool response contains fields outside approved `output_schema` (strict mode) | [response-inspection.md Stage 2](response-inspection.md) |

@@ -259,11 +259,21 @@ def _rpc_error(
     return JSONResponse({"jsonrpc": "2.0", "error": error, "id": rpc_id})
 
 
+#: error.data of a tools/call whose params are malformed: refused before a call
+#: exists, so it has no call_id.
+_INVALID_PARAMS = {"error_code": "MCP_INVALID_PARAMS"}
+
+
 def _kill_switch_response(
-    rpc_id: Any, agent_id: str | None, receipt: dict[str, Any] | None = None
+    rpc_id: Any, agent_id: str | None, receipt: dict[str, Any] | None = None,
+    call_id: str | None = None,
 ) -> JSONResponse:
-    """Refusal for a call arriving while the kill switch holds the gateway stopped."""
+    """Refusal for a call arriving while the kill switch holds the gateway stopped.
+    It is refused before it is audited, so it has no audit_entry_hash: the signed
+    receipt, when there is a session, is its evidence."""
     meta: dict[str, Any] = {"error_code": "KILL_SWITCH_TRIPPED", "agent_id": agent_id}
+    if call_id is not None:
+        meta["call_id"] = call_id
     if receipt is not None:
         meta["receipt"] = receipt
     return _tool_refusal(rpc_id, "Refused: this agent is blocked by the kill switch", meta)
@@ -880,19 +890,21 @@ class MCPServer:
         # prevent, just unguarded here.
         raw_name = params.get("name", "")
         if not isinstance(raw_name, str):
-            return _rpc_error(rpc_id, -32602, "Invalid params: name must be a string")
+            return _rpc_error(rpc_id, -32602, "Invalid params: name must be a string",
+                              _INVALID_PARAMS)
         # POLICY-002: canonicalize tool names at ingress so Cedar policy, catalog, and
         # request all use the same case - prevents case-variant bypass of deny rules.
         tool_name: str = raw_name.lower()
         arguments: dict[str, Any] = params.get("arguments", {})
         if not isinstance(arguments, dict):
-            return _rpc_error(rpc_id, -32602, "Invalid params: arguments must be an object")
+            return _rpc_error(rpc_id, -32602, "Invalid params: arguments must be an object",
+                              _INVALID_PARAMS)
 
         # #518/#562: depth, key-count and string-length caps, matching
         # scripts/mock_upstream.py.
         violation = _arg_shape_violation(arguments)
         if violation is not None:
-            return _rpc_error(rpc_id, -32602, f"Invalid params: {violation}")
+            return _rpc_error(rpc_id, -32602, f"Invalid params: {violation}", _INVALID_PARAMS)
 
         call_id = str(uuid.uuid4())
         # A malformed _cmcp (string, list, number) must not 500 the call path.
@@ -956,7 +968,7 @@ class MCPServer:
                 tool_name,
                 self._session.session_id if self._session is not None else None,
             )
-            return _kill_switch_response(rpc_id, exc.detail, receipt)
+            return _kill_switch_response(rpc_id, exc.detail, receipt, call_id)
         except Exception as exc:
             logger.error("TEE_FAULT during call_tool: call_id=%s error=%s", call_id, exc)
             await self._observe_for_kill_switch(call_id)
