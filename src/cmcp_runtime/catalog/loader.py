@@ -279,6 +279,23 @@ def load_catalog(
     except (json.JSONDecodeError, ValueError) as exc:
         raise ConfigError(f"Catalog JSON parse error: {exc}") from exc
 
+    return catalog_from_entries(
+        raw_list,
+        expected_hash,
+        extra_sensitivity_levels=extra_sensitivity_levels,
+        extra_compliance_domains=extra_compliance_domains,
+    )
+
+
+def catalog_from_entries(
+    raw_list: Any,
+    expected_hash: str | None = None,
+    *,
+    extra_sensitivity_levels: frozenset[str] = frozenset(),
+    extra_compliance_domains: frozenset[str] = frozenset(),
+) -> ToolCatalog:
+    """Validate catalog entries already read as JSON, with every check
+    load_catalog makes (the gateway's): the catalog it would serve, or ConfigError."""
     if not isinstance(raw_list, list):
         raise ConfigError("Catalog must be a JSON array of entries")
 
