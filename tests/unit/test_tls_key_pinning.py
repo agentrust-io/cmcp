@@ -287,3 +287,54 @@ def test_bad_backup_pins_are_refused(tmp_path, pins, message):
 
     with pytest.raises(ConfigError, match=message):
         load_catalog(_catalog(tmp_path, next_tls_fingerprints=pins))
+
+
+# ── The transport's own paths ─────────────────────────────────────────────────
+
+
+class _Handshaken:
+    """A TLS stream after the handshake, presenting *der* (None: no certificate)."""
+
+    def __init__(self, der):
+        self.der, self.closed = der, False
+
+    def get_extra_info(self, info):
+        if info != "ssl_object":
+            return None
+        return type("SSLObject", (), {"getpeercert": lambda _s, binary_form: self.der})()
+
+    async def aclose(self):
+        self.closed = True
+
+
+class _Plain:
+    """A connection before TLS: start_tls hands back *tls*."""
+
+    def __init__(self, tls):
+        self.tls = tls
+
+    async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        return self.tls
+
+
+@pytest.mark.parametrize("der", [None, b""])
+async def test_a_peer_with_no_certificate_is_refused_before_any_request(der):
+    tls = _Handshaken(der)
+    stream = tls_pinning._PinnedStream(_Plain(tls), ("SHA256:" + "B" * 43 + "=",), "key-pinned")
+    with pytest.raises(tls_pinning.TLSPinMismatchError, match="no peer certificate"):
+        await stream.start_tls(ssl.create_default_context())
+    assert tls.closed  # torn down: nothing was written to it
+
+
+async def test_a_unix_socket_connection_is_pinned_as_well():
+    class _Backend:
+        async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+            return _Plain(_Handshaken(None))
+
+    pins = ("SHA256:" + "B" * 43 + "=", "SHA256:" + "C" * 43 + "=")
+    backend = tls_pinning._PinnedBackend(_Backend(), pins, "cert-pinned")
+    stream = await backend.connect_unix_socket("/run/mcp.sock")
+    assert isinstance(stream, tls_pinning._PinnedStream)
+    assert (stream._pins, stream._rotation_mode) == (pins, "cert-pinned")
+    with pytest.raises(tls_pinning.TLSPinMismatchError):
+        await stream.start_tls(ssl.create_default_context())
