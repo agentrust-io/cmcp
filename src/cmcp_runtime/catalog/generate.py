@@ -519,9 +519,8 @@ async def generate(
             continue
         accept_rest = not interactive
         for tool in sorted(observed.tools, key=lambda t: str(t.get("name"))):
-            name = tool.get("name")
-            if not isinstance(name, str) or not name:
-                raise CatalogGenerationError(f"{spec.label}: a tool has no name")
+            # collect_tools (both transports) refuses a listing with a nameless tool.
+            name: str = tool["name"]
             if name in spec.exclude:
                 say(f"  - {name}  (excluded in the servers file)")
                 continue

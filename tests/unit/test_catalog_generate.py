@@ -756,3 +756,119 @@ def test_cli_pin(tls, tmp_path):
     junk.write_text("nope")
     bad = CliRunner().invoke(cli, ["catalog", "pin", str(junk)])
     assert bad.exit_code == 1 and "not a PEM" in bad.output
+
+
+# ── Every refusal of a servers file, and how observing can fail ───────────────
+
+
+@pytest.mark.parametrize(
+    "old, new, message",
+    [
+        ("  - name: Weather\n", "  - name: ''\n", "name must be a non-empty string"),
+        ("    url: https://weather.example.com/mcp\n",
+         "    url: https://weather.example.com/mcp\n    transport: stdio\n",
+         "transport must be streamable-http or http-sse"),
+        ("    command: npx\n", "    command: npx\n    transport: streamable-http\n",
+         "a command server's transport is stdio"),
+        ("    args: [-y, server-filesystem, /data]\n", "    args: -y\n",
+         "args must be a list of strings"),
+        ("    command: npx\n", "    command: npx\n    binary_digest: md5:abc\n",
+         "binary_digest must be sha256"),
+        ("    url: https://weather.example.com/mcp\n",
+         "    url: https://weather.example.com/mcp\n    spiffe_id: http://x\n",
+         "spiffe_id must start with spiffe://"),
+        ("    exclude: [weather.debug]\n", "    exclude: weather.debug\n",
+         "exclude must be a list of tool names"),
+        ("    tools:\n      weather.history: {sensitivity_level: confidential}\n",
+         "    tools: [weather.history]\n", "tools must map a tool name to overrides"),
+        ("      weather.history: {sensitivity_level: confidential}\n",
+         "      weather.history: 5\n", "weather.history must be a mapping"),
+        ("    requires_baa: false\n    exclude", "    requires_baa: maybe\n    exclude",
+         "requires_baa must be true or false"),
+    ],
+)
+def test_each_refusal_of_a_servers_file(tmp_path, old, new, message):
+    assert GOOD.count(old) == 1, old
+    path = tmp_path / "servers.yaml"
+    path.write_text(GOOD.replace(old, new))
+    with pytest.raises(CatalogGenerationError, match=message):
+        load_servers_file(path)
+
+
+async def test_a_listing_refused_by_the_reader_keeps_its_reason(tools_server, monkeypatch):
+    from cmcp_runtime.catalog import generate as module
+
+    async def refuse(fetch_page):
+        raise CatalogGenerationError("the listing is too large")
+
+    monkeypatch.setattr(module, "collect_tools", refuse)
+    with pytest.raises(CatalogGenerationError, match="^the listing is too large$"):
+        await module.observe(_spec(tools_server[0]))
+
+
+def test_a_tls_server_that_presents_no_certificate_is_refused(monkeypatch):
+    from cmcp_runtime.catalog import generate as module
+
+    class _Socket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def getpeercert(self, binary_form=False):
+            return None
+
+    class _Context:
+        def wrap_socket(self, raw, server_hostname=None):
+            return _Socket()
+
+    monkeypatch.setattr(module.socket, "create_connection", lambda *a, **k: _Socket())
+    monkeypatch.setattr(tls_pinning, "default_ssl_context", lambda: _Context())
+    with pytest.raises(CatalogGenerationError, match="no peer certificate"):
+        module._peer_certificate("tools.example.com", 443)
+
+
+class _FakeStdio:
+    """A stdio server that fails as told: on start, by answering nothing, or
+    unmeasured."""
+
+    fail = "start"
+
+    def __init__(self, spawn, **_kw):
+        self.measured_digest = None if self.fail == "unmeasured" else "sha256:" + "a" * 64
+
+    async def start(self):
+        if self.fail == "start":
+            raise OSError("no such program")
+
+    async def list_tools(self):
+        return None if self.fail == "silent" else [{"name": "x.y", "inputSchema": {}}]
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.parametrize("fail, message", [
+    ("start", "could not start or list: no such program"),
+    ("silent", "did not answer tools/list"),
+    ("unmeasured", "the binary could not be measured"),
+])
+async def test_a_stdio_server_that_cannot_be_observed(stdio_script, monkeypatch, fail, message):
+    from cmcp_runtime.catalog import generate as module
+
+    monkeypatch.setattr(module, "StdioServer", type("Fake", (_FakeStdio,), {"fail": fail}))
+    with pytest.raises(CatalogGenerationError, match=message):
+        await module.observe(_stdio(stdio_script))
+
+
+async def test_a_spiffe_id_is_written_with_the_server(tools_server):
+    [entry, *_] = await _generate(_spec(tools_server[0], spiffe_id="spiffe://example.org/tools"))
+    assert entry["server"]["spiffe_id"] == "spiffe://example.org/tools"
+
+
+async def test_a_tool_without_a_name_is_refused(tools_server):
+    url, handler = tools_server
+    handler.tools = [WEATHER, {"description": "nameless", "inputSchema": {}}]
+    with pytest.raises(CatalogGenerationError, match="invalid tool name"):
+        await _generate(_spec(url))
