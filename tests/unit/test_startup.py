@@ -706,3 +706,321 @@ def test_startup_fails_closed_on_unreadable_revocation_list(complete_setup):
     with pytest.raises(SystemExit) as exc_info:
         run_startup(str(config_path))
     assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("policy_failure", ["hash", "manifest", "signing_key", None])
+def test_sealing_waits_for_policy_acceptance(complete_setup, monkeypatch, caplog, policy_failure):
+    """Exercise the real policy loader; TPM seams only are synthetic (#782)."""
+    from types import SimpleNamespace
+
+    import cmcp_runtime.startup as startup
+    from cmcp_runtime.audit.keys import SigningKey
+    from cmcp_runtime.tee.base import SoftwareOnlyProvider
+    from cmcp_runtime.tee.measurement import GatewayMeasurement
+
+    config_path = Path(complete_setup)
+    config_path.write_text(config_path.read_text() + "attestation:\n  provider: tpm\n  seal_signing_key: true\n")
+    key = SigningKey(b"s" * 32)
+    provider = SoftwareOnlyProvider()
+    monkeypatch.setattr(provider, "provider_name", lambda: "tpm")
+    monkeypatch.setattr(startup, "detect_provider", lambda config: provider)
+    start = SimpleNamespace(public_key=key.public_key_bytes, lock=MagicMock())
+    monkeypatch.setattr(startup, "_begin_sealed_start", lambda config: start)
+    measurement = GatewayMeasurement("a" * 64, {})
+    monkeypatch.setattr(startup, "_measure_gateway", lambda *args: measurement)
+    monkeypatch.setattr(startup, "_extend_measurement", lambda *args: (None, None))
+    events = []
+    real_load = startup.load_policy_bundle
+
+    def load(*args, **kwargs):
+        result = real_load(*args, **kwargs)
+        events.append("policy accepted")
+        return result
+
+    held = SimpleNamespace(seed=b"s" * 32)
+
+    def finish(actual_start, actual_measurement):
+        assert actual_start is start and actual_measurement is measurement
+        events.append("seal")
+        return held
+
+    monkeypatch.setattr(startup, "load_policy_bundle", load)
+    monkeypatch.setattr(startup, "_finish_sealed_start", finish)
+    monkeypatch.delenv("CMCP_POLICY_HASH", raising=False)
+    monkeypatch.delenv("CMCP_POLICY_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("CMCP_POLICY_SUCCESSOR_SIGNING_KEY", raising=False)
+    if policy_failure == "hash":
+        monkeypatch.setenv("CMCP_POLICY_HASH", "sha256:" + "0" * 64)
+    elif policy_failure == "manifest":
+        (config_path.parent / "policy" / "manifest.json").write_text("not json")
+    elif policy_failure == "signing_key":
+        monkeypatch.setenv("CMCP_POLICY_SIGNING_KEY", "invalid")
+
+    if policy_failure is not None:
+        with pytest.raises(SystemExit) as exc:
+            run_startup(complete_setup)
+        assert exc.value.code == 1
+        assert events == []
+        expected = {"hash": "POLICY_HASH_MISMATCH", "manifest": "Policy bundle invalid",
+                    "signing_key": "POLICY_SIGNING_KEY_INVALID"}
+        assert expected[policy_failure] in caplog.text
+    else:
+        ctx = run_startup(complete_setup)
+        assert events == ["policy accepted", "seal"]
+        assert ctx.sealed_key is held
+        if ctx.audit_store is not None:
+            ctx.audit_store.close()
+
+
+@pytest.mark.parametrize(
+    ("failure_config", "expected"),
+    [
+        ("kill_switch:\n  enabled: true\n", "KILL_SWITCH_REQUIRES_IDENTITY"),
+        ("kill_switch:\n  enabled: true\n", "KILL_SWITCH_STORE_UNAVAILABLE"),
+        ("audit_db_path: {directory}\n", "AUDIT_STORE_UNAVAILABLE"),
+        ("session_state_path: {directory}\n", "SESSION_STATE_STORE_UNAVAILABLE"),
+        ("conformance_profile: aarm\n", "CONFORMANCE_PROFILE_UNSATISFIED"),
+    ],
+)
+def test_sealing_waits_for_late_validation_and_allows_corrected_start(
+    complete_setup, monkeypatch, caplog, failure_config, expected
+):
+    """Late refusals must not provision; correcting the config can then start."""
+    from threading import Lock
+    from types import SimpleNamespace
+
+    import cmcp_runtime.startup as startup
+    from cmcp_runtime.audit.keys import SigningKey
+    from cmcp_runtime.tee.base import SoftwareOnlyProvider
+    from cmcp_runtime.tee.measurement import GatewayMeasurement
+
+    config_path = Path(complete_setup)
+    if expected == "KILL_SWITCH_STORE_UNAVAILABLE":
+        _agent_manifest_config(complete_setup)
+    valid = config_path.read_text() + (
+        "attestation:\n  provider: tpm\n  seal_signing_key: true\n"
+    )
+    config_path.write_text(valid + failure_config.format(directory=config_path.parent))
+    key = SigningKey(b"s" * 32)
+    provider = SoftwareOnlyProvider()
+    monkeypatch.setattr(provider, "provider_name", lambda: "tpm")
+    monkeypatch.setattr(startup, "detect_provider", lambda config: provider)
+
+    # Model exclusive ownership on every CI platform. The swtpm integration
+    # tests exercise the real Linux file lock.
+    lock = Lock()
+
+    def begin(_config):
+        assert lock.acquire(blocking=False), "startup left the store lock held"
+        store_lock = startup.StoreLock(SimpleNamespace(close=lock.release))
+        return SimpleNamespace(public_key=key.public_key_bytes, lock=store_lock)
+
+    monkeypatch.setattr(startup, "_begin_sealed_start", begin)
+    monkeypatch.delenv("CMCP_POLICY_SIGNING_KEY", raising=False)
+    monkeypatch.delenv("CMCP_POLICY_SUCCESSOR_SIGNING_KEY", raising=False)
+    monkeypatch.setattr(startup, "_measure_gateway", lambda *args: GatewayMeasurement("a" * 64, {}))
+    monkeypatch.setattr(startup, "_extend_measurement", lambda *args: (None, None))
+    finish = MagicMock(side_effect=lambda start, _: SimpleNamespace(
+        seed=b"s" * 32, release=start.lock.release
+    ))
+    monkeypatch.setattr(startup, "_finish_sealed_start", finish)
+
+    with monkeypatch.context() as failure:
+        if expected == "KILL_SWITCH_STORE_UNAVAILABLE":
+            failure.setattr(startup, "KillSwitchBlockStore", MagicMock(side_effect=OSError))
+        with pytest.raises(SystemExit) as exc:
+            run_startup(complete_setup)
+    assert exc.value.code == 1
+    assert expected in caplog.text
+    finish.assert_not_called()
+
+    if expected == "KILL_SWITCH_STORE_UNAVAILABLE":
+        valid += failure_config
+    config_path.write_text(valid)
+    ctx = run_startup(complete_setup)
+    try:
+        finish.assert_called_once()
+        assert ctx.signing_key.public_key_bytes == key.public_key_bytes
+        assert ctx.sealed_key is not None
+        assert lock.locked()
+        if expected == "KILL_SWITCH_STORE_UNAVAILABLE":
+            assert ctx.kill_switch_store is not None
+    finally:
+        if ctx.sealed_key is not None:
+            ctx.sealed_key.release()
+        if ctx.audit_store is not None:
+            ctx.audit_store.close()
+
+
+def test_a_tpm_that_fails_after_detection_fails_startup_closed(complete_setup, caplog):
+    """Detection reads the PCRs once; the report opens a fresh session. A TPM that
+    stops answering in between is a refused start, never a degraded one."""
+    from cmcp_runtime.tee.tpm import TPMProvider
+
+    provider = TPMProvider()
+    provider.get_attestation_report = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("TPM device found but could not read PCRs: tcti:IO failure")
+    )
+    with patch("cmcp_runtime.startup.detect_provider", return_value=provider), \
+         patch("cmcp_runtime.startup._measure_gateway", return_value=None), \
+         patch("cmcp_runtime.startup._extend_measurement", return_value=(None, None)), \
+         caplog.at_level("CRITICAL"), pytest.raises(SystemExit) as exc_info:
+        run_startup(complete_setup)
+    assert exc_info.value.code == 1
+    assert "ATTESTATION_REPORT_UNAVAILABLE" in caplog.text
+
+
+# ── A hardware provider's software-only report ───────────────────────────────
+#
+# A TPM can be detected and still give a report that proves nothing about the
+# hardware: read through tpm2-tools (no quote), with a quote that failed, or
+# after falling back to SHA-1. Production never runs on one. The measurement
+# step runs for real here: it extends the gateway digest into an NV index,
+# which needs tpm2-pytss, so a tpm2-tools-only host stops there; an ESAPI host
+# gets past it and is stopped by the report check. Only the TPM operations the
+# fake cannot perform (the extend itself) and the code digest, which an
+# editable install cannot compute, are given.
+
+_SHA256_PCRS = "\n".join(["sha256:", *[f"  {i} : 0x" + "cd" * 32 for i in range(8)]])
+_SHA1_PCRS = "\n".join(["sha1:", *[f"  {i} : 0x" + "ab" * 20 for i in range(8)]])
+
+
+def _pcrread(returncode: int, stdout: str = "") -> MagicMock:
+    import subprocess
+
+    result = MagicMock(spec=subprocess.CompletedProcess)
+    result.returncode, result.stdout = returncode, stdout
+    result.stderr = "" if returncode == 0 else "bank unavailable"
+    return result
+
+
+def _tools_only(monkeypatch, *results: MagicMock) -> None:
+    """tpm2-tools and no tpm2-pytss, wherever the tests run."""
+    import subprocess
+    import sys
+
+    monkeypatch.setattr("cmcp_runtime.tee.tpm._TSS2_AVAILABLE", False)
+    monkeypatch.setitem(sys.modules, "tpm2_pytss.ESAPI", None)  # import fails
+    monkeypatch.setattr(subprocess, "run", MagicMock(side_effect=list(results)))
+
+
+def _esapi(monkeypatch, tmp_path: Path, banks: dict[str, object]) -> None:
+    """tpm2-pytss faked, a quote that fails: the attestation key cannot be made."""
+    from cmcp_runtime.tee.measurement import ExtendResult
+    from tests.unit.test_tee_providers import _FakeEsapi, fake_tss2
+
+    fake_tss2(tmp_path, monkeypatch)
+    monkeypatch.setattr(_FakeEsapi, "banks", banks)
+    monkeypatch.setattr(
+        "cmcp_runtime.tee.tpm.TPMProvider._attestation_key",
+        MagicMock(side_effect=RuntimeError("TPM2_CreatePrimary failed")),
+    )
+    extended = ExtendResult(
+        index=0x01500020, before=b"\x00" * 32, after=b"\x01" * 32, provisioned=False
+    )
+    monkeypatch.setattr("cmcp_runtime.startup._extend_and_certify", lambda *_: (extended, None))
+
+
+def _measured() -> object:
+    from cmcp_runtime.tee.measurement import GatewayMeasurement
+
+    return GatewayMeasurement(
+        digest=b"\x11" * 32, components={"code": "c" * 64, "policy": "p" * 64, "config": "f" * 64}
+    )
+
+
+def _start_with(setup: str, provider):
+    with patch("cmcp_runtime.startup.detect_provider", return_value=provider), \
+         patch("cmcp_runtime.startup._measure_gateway", return_value=_measured()):
+        return run_startup(setup)
+
+
+@pytest.fixture
+def production_setup(complete_setup, monkeypatch):
+    import cmcp_runtime.config as _cfg
+
+    monkeypatch.delenv("CMCP_DEV_MODE", raising=False)
+    monkeypatch.setattr(_cfg, "DEV_MODE", False)
+    return complete_setup
+
+
+def _software_only_tpm(case: str, monkeypatch, tmp_path: Path) -> None:
+    from tests.unit.test_tee_providers import GOOD
+
+    if case == "tpm2-tools, no quote":
+        _tools_only(monkeypatch, _pcrread(0, _SHA256_PCRS))
+    elif case == "tpm2-tools, SHA-1 after detection":
+        _tools_only(monkeypatch, _pcrread(1), _pcrread(0, _SHA1_PCRS))
+    elif case == "ESAPI, quote failed":
+        _esapi(monkeypatch, tmp_path, {"sha256": GOOD})
+    else:  # "ESAPI, SHA-1 after detection"
+        _esapi(monkeypatch, tmp_path, {"sha256": RuntimeError("bank gone"), "sha1": [b"\xab" * 20] * 8})
+
+
+# case: (the report's measurement_note, the diagnostic production stops with)
+_SOFTWARE_ONLY_TPM = {
+    "tpm2-tools, no quote": ("tpm-pcr-read-unsigned", "MEASUREMENT_UNAVAILABLE"),
+    "tpm2-tools, SHA-1 after detection": ("sha1-bank-fallback", "MEASUREMENT_UNAVAILABLE"),
+    "ESAPI, quote failed": ("tpm-pcr-read-unsigned", "ATTESTATION_NOT_HARDWARE_BACKED"),
+    "ESAPI, SHA-1 after detection": ("sha1-bank-fallback", "ATTESTATION_NOT_HARDWARE_BACKED"),
+}
+
+
+@pytest.mark.parametrize("case", list(_SOFTWARE_ONLY_TPM))
+def test_production_never_runs_on_a_software_only_report_from_a_tpm(
+    production_setup, monkeypatch, tmp_path, caplog, case
+):
+    from cmcp_runtime.tee.tpm import TPMProvider
+
+    note, stopped_by = _SOFTWARE_ONLY_TPM[case]
+    _software_only_tpm(case, monkeypatch, tmp_path)
+    report = TPMProvider().get_attestation_report(b"\x00" * 64)
+    assert (report.provider, report.measurement_note) == ("software-only", note)
+    _software_only_tpm(case, monkeypatch, tmp_path)  # fresh backend answers for the start
+    with caplog.at_level("CRITICAL"), pytest.raises(SystemExit) as exc_info:
+        _start_with(production_setup, TPMProvider())
+    assert exc_info.value.code == 1
+    assert stopped_by in caplog.text
+    if stopped_by == "MEASUREMENT_UNAVAILABLE":
+        # tpm2-tools alone cannot extend the NV index: it stops before any report.
+        assert "tpm2-pytss is required" in caplog.text
+        assert "ATTESTATION_NOT_HARDWARE_BACKED" not in caplog.text
+    else:
+        assert note in caplog.text
+
+
+@pytest.mark.parametrize("case", list(_SOFTWARE_ONLY_TPM))
+def test_development_runs_on_a_software_only_report_from_a_tpm(
+    complete_setup, monkeypatch, tmp_path, case
+):
+    from cmcp_runtime.tee.tpm import TPMProvider
+
+    _software_only_tpm(case, monkeypatch, tmp_path)
+    ctx = _start_with(complete_setup, TPMProvider())
+    try:
+        assert ctx.attestation_report.provider == "software-only"
+        assert ctx.attestation_report.measurement_note == _SOFTWARE_ONLY_TPM[case][0]
+    finally:
+        if ctx.audit_store is not None:
+            ctx.audit_store.close()
+
+
+def test_production_passes_a_hardware_report_on_to_the_next_check(production_setup, caplog):
+    """Control: the check refuses software-only reports, not every production start.
+    This one goes on to fail where production always does without a bearer token."""
+    from datetime import UTC, datetime
+
+    from cmcp_runtime.tee.base import AttestationReport
+
+    provider = MagicMock()
+    provider.provider_name.return_value = "tpm"
+    provider.get_attestation_report.return_value = AttestationReport(
+        provider="tpm", measurement="sha256:" + "ab" * 32, report_data="00" * 64,
+        raw_evidence=b"quote", attestation_generated_at=datetime.now(tz=UTC),
+        attestation_validity_seconds=3600,
+    )
+    with caplog.at_level("CRITICAL"), pytest.raises(SystemExit), \
+         patch("cmcp_runtime.startup._extend_measurement", return_value=(None, None)):
+        _start_with(production_setup, provider)
+    assert "ATTESTATION_NOT_HARDWARE_BACKED" not in caplog.text
+    assert "bearer" in caplog.text.lower()

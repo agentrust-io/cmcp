@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,8 +39,16 @@ class KillSwitchRefusalResult:
     errors: list[str] = field(default_factory=list)
 
 
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _b64url_decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if not isinstance(value, str) or not _B64URL_RE.fullmatch(value) or len(value) % 4 == 1:
+        raise ValueError("invalid canonical base64url")
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    if base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != value:
+        raise ValueError("non-canonical base64url encoding")
+    return raw
 
 
 def verify_kill_switch_refusal(
@@ -76,7 +85,7 @@ def verify_kill_switch_refusal(
         try:
             public_key = Ed25519PublicKey.from_public_bytes(_b64url_decode(receipt_key))
             public_key.verify(_b64url_decode(signature), _canonical_json(receipt))
-        except (ValueError, binascii.Error):
+        except (TypeError, ValueError, binascii.Error):
             errors.append("receipt key or signature cannot be decoded")
         except InvalidSignature:
             errors.append("receipt signature verification failed")
@@ -89,16 +98,26 @@ def verify_kill_switch_refusal(
         errors.append("claim does not record that the kill switch stopped this session")
 
     digest = receipt.get("claim_digest")
+    try:
+        claim_bytes: bytes | None = _canonical_json(claim)
+    except (TypeError, ValueError) as exc:  # unsupported version, or no RFC 8785 form
+        claim_bytes = None
+        errors.append(f"claim cannot be canonicalized: {exc}")
     if not isinstance(digest, str):
         errors.append(
             "receipt is not bound to a signed claim (issued before the session's claim existed)"
         )
-    elif digest != "sha256:" + hashlib.sha256(_canonical_json(claim)).hexdigest():
+    elif claim_bytes is not None and digest != "sha256:" + hashlib.sha256(claim_bytes).hexdigest():
         errors.append("receipt claim_digest does not match the claim")
 
     identity = gateway.get("agent_identity")
     if isinstance(identity, dict) and receipt.get("agent_id") != identity.get("agent_id"):
         errors.append("receipt names a different agent identity than the claim")
+
+    for req_field in ("agent_id", "session_id", "refused_at"):
+        val = receipt.get(req_field)
+        if not isinstance(val, str) or not val:
+            errors.append(f"receipt.{req_field} must be a non-empty string")
 
     return KillSwitchRefusalResult(
         valid=not errors,

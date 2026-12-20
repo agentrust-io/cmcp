@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import pytest
+import rfc8785
 
 from cmcp_runtime.agent_manifest import AgentManifestBinding
 from cmcp_runtime.audit.chain import AuditChain
@@ -124,10 +125,24 @@ def test_close_session_produces_gateway_claim() -> None:
     mgr = SessionManager(_make_ctx())
     state, chain = mgr.create_session()
     claim = mgr.close_session(state.session_id, state, chain)
-    assert claim["cmcp_version"] == "1.0"
+    assert claim["cmcp_version"] == "1.1"
     assert "trace" in claim
     assert "gateway" in claim
     assert "signature" in claim
+
+
+def test_close_session_claim_carries_the_measured_code() -> None:
+    from cmcp_runtime.tee.measurement import measurement_from_components
+
+    ctx = _make_ctx()
+    ctx.gateway_measurement = measurement_from_components(
+        {"code": "ab" * 32, "policy": "cd" * 32, "config": "ef" * 32}
+    )
+    mgr = SessionManager(ctx)
+    state, chain = mgr.create_session()
+    claim = mgr.close_session(state.session_id, state, chain)
+    assert claim["trace"]["build_provenance"] == {"slsa_level": 0, "digest": "sha256:" + "ab" * 32}
+    assert claim["gateway"]["trace_omitted"] == ["model"]
 
 
 def test_close_session_claim_is_signed() -> None:
@@ -158,6 +173,22 @@ def test_close_session_claim_session_id_matches() -> None:
     state, chain = mgr.create_session()
     claim = mgr.close_session(state.session_id, state, chain)
     assert claim["gateway"]["session_id"] == state.session_id
+
+
+def test_claim_links_and_refusal_digest_use_jcs() -> None:
+    mgr = SessionManager(_make_ctx())
+    state, chain = mgr.create_session()
+    claim = mgr.close_session(state.session_id, state, chain)
+    assert mgr._last_claim_hash == "sha256:" + hashlib.sha256(rfc8785.dumps(claim)).hexdigest()
+    state2, chain2 = mgr.create_session()
+    successor = mgr.close_session(state2.session_id, state2, chain2)
+    assert successor["gateway"]["prev_claim_hash"] == (
+        "sha256:" + hashlib.sha256(rfc8785.dumps(claim)).hexdigest()
+    )
+    claim["gateway"]["session_id"] = "café"
+    receipt = mgr.refusal_receipt("café", state.session_id)
+    body = {k: v for k, v in claim.items() if k != "signature"}
+    assert receipt["claim_digest"] == "sha256:" + hashlib.sha256(rfc8785.dumps(body)).hexdigest()
 
 
 def test_close_session_claim_includes_agent_identity_binding() -> None:
@@ -231,7 +262,7 @@ def test_get_trace_claim_returns_claim_for_closed_session() -> None:
     mgr.close_session(state.session_id, state, chain)
     result = mgr.get_trace_claim(state.session_id)
     assert result is not None
-    assert result["cmcp_version"] == "1.0"
+    assert result["cmcp_version"] == "1.1"
 
 
 # ── get_audit_bundle ──────────────────────────────────────────────────────────
@@ -451,7 +482,7 @@ def test_transcript_prefers_effective_data_class_over_catalog() -> None:
         effective_data_class="confidential",
     )
     claim = mgr.close_session(state.session_id, state, chain)
-    entries = claim["trace"]["tool_transcript"]["entries"]
+    entries = claim["gateway"]["transcript_entries"]
     assert entries[0]["data_class"] == "confidential"
 
 
@@ -463,7 +494,7 @@ def test_transcript_falls_back_to_catalog_when_no_effective_data_class() -> None
     state, chain = mgr.create_session()
     chain.append("tool_call", call_id="c1", tool_name="t", policy_decision="allow")
     claim = mgr.close_session(state.session_id, state, chain)
-    entries = claim["trace"]["tool_transcript"]["entries"]
+    entries = claim["gateway"]["transcript_entries"]
     assert entries[0]["data_class"] == "pii"
 
 

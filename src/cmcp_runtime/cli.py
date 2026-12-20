@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import math
 import sys
 from typing import TYPE_CHECKING, Any
 
@@ -218,6 +220,50 @@ def client_bridge(gateway_url: str, token_env: str) -> None:
         raise click.ClickException(str(exc)) from exc
 
 
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate object member {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(token: str) -> Any:
+    raise ValueError(f"{token} is not JSON")
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"{token} is too large for a finite number")
+    return value
+
+
+def _load_verify_json(path: str) -> Any:
+    """Read a claim or audit bundle as strict JSON. A repeated member, NaN,
+    Infinity or a number that overflows has no single meaning, and two parsers
+    could read the signed bytes differently, so each is refused."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(
+                f,
+                object_pairs_hook=_unique_members,
+                parse_constant=_no_constant,
+                parse_float=_finite_number,
+            )
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(
+            f"Invalid JSON in {path!r} at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise click.ClickException(f"Cannot decode {path!r} as UTF-8: {exc}") from exc
+    except ValueError as exc:  # the hooks above; the two ValueError subclasses are caught first
+        raise click.ClickException(f"Invalid JSON in {path!r}: {exc}") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Cannot read {path!r}: {exc}") from exc
+
+
 @main.command()
 @click.argument("claim_file", type=click.Path(exists=True))
 @click.option("--policy-hash", default=None,
@@ -266,16 +312,13 @@ def verify(
     consistency, and (when pinned) the policy and catalog hashes.
     Exits 0 when verified, 1 otherwise.
     """
-    import json as _json
-
     from cmcp_runtime.agent_manifest import (
         load_agent_manifest,
         load_agent_manifest_trust_policy,
     )
     from cmcp_verify import ApprovedHashes, verify_audit_bundle, verify_trace_claim
 
-    with open(claim_file) as f:
-        claim = _json.load(f)
+    claim = _load_verify_json(claim_file)
 
     pinned_policy = policy_hash is not None
     pinned_catalog = catalog_hash is not None
@@ -330,8 +373,7 @@ def verify(
 
     bundle_ok = True
     if audit_bundle is not None:
-        with open(audit_bundle) as f:
-            bundle = _json.load(f)
+        bundle = _load_verify_json(audit_bundle)
         bundle_result = verify_audit_bundle(bundle, claim)
         bundle_ok = bundle_result.verified
         _line(
@@ -347,6 +389,11 @@ def verify(
         click.echo(
             "[cmcp verify] note: "
             + result.details.get("hardware_attestation", "hardware attestation not verified")
+        )
+    if result.trace_omitted:
+        click.echo(
+            "[cmcp verify] note: not a complete TRACE record; the gateway did not observe "
+            + ", ".join(result.trace_omitted)
         )
     click.echo(f"[cmcp verify] RESULT: {'PASS' if overall else 'FAIL'} ({result.status.value})")
     if not overall:

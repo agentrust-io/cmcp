@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **Catalog hashes and definition hashes now use RFC 8785 (JCS) canonical UTF-8 bytes (#837).** Earlier releases hashed and signed `json.dumps(..., sort_keys=True, ensure_ascii=True)`. An existing `definition_hash` or `CMCP_CATALOG_HASH` / `tool_catalog.hash` containing non-ASCII text, floating-point or scientific-notation numbers normalized differently by RFC 8785, or object keys whose UTF-16 code-unit order differs from Unicode code-point order produces a different digest. Upgrade in this order, following the [upgrade sequence](docs/spec/attestation.md#upgrade-sequence-across-the-rfc-8785-jcs-transition) in [`docs/spec/attestation.md` §5.4](docs/spec/attestation.md#54-catalog-update-procedure):
+  1. Recompute the stored `definition_hash` of every affected catalog entry, including entries whose `approved_definition` is unchanged. A legacy stored hash on an unchanged non-ASCII definition fails `load_catalog` with `definition_hash mismatch`.
+  2. Only then recompute the catalog hash and update `CMCP_CATALOG_HASH` / `tool_catalog.hash`. The catalog hash covers the stored `definition_hash` fields, so a pin computed before step 1 is stale.
+
+  TRACE Claims move to RFC 8785 as `cmcp_version` 1.1 (see Changed). The verifier picks the canonical form from the signed version, so claims already signed as 1.0 keep verifying and need no reissue.
+
+  In addition, the `rfc8785` serializer enforces the I-JSON safe-integer limit (`±(2^53 - 1)`); catalogs containing integers of `2^53` or more (such as `"maximum": 9223372036854775807`) are now refused with `ConfigError` at load time.
+
 ### Added
 
 - **A sealed TRACE signing key on the TPM tier (#462), off by default.** With
@@ -24,6 +34,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `tpm` extra for tpm2-pytss. On Linux, CI's test job installs it and runs the
   TPM tier against swtpm.
 
+### Changed
+
+- **Claims are signed over RFC 8785 (JCS) and carry only observed TRACE fields
+  (`cmcp_version` 1.1).** 1.0 signed sorted-key JSON with ASCII escapes, so a
+  genuine claim with a non-ASCII tool name, or a whole-number float such as
+  `deny_rate_threshold: 1.0`, failed any verifier that rebuilt the signed bytes
+  with RFC 8785.
+  1.0 also failed TRACE Level 0: it had no `appraisal`, and its `trace` block held
+  `tool_transcript.entries`, which TRACE does not define. A 1.1 claim:
+  - adds `trace.appraisal` with status `none` (the gateway appraises nothing);
+  - adds `trace.build_provenance` (SLSA level 0, the measured code digest) only
+    when the gateway measured itself;
+  - never fills `trace.model`, which the gateway does not observe;
+  - lists each left-out required TRACE field in `gateway.trace_omitted`;
+  - moves the per-call entries to `gateway.transcript_entries`.
+
+  `prev_claim_hash` is now JCS too. `cmcp_verify` picks the canonical form from
+  the signed `cmcp_version`, so 1.0 claims still verify. Consumers reading
+  `trace.tool_transcript.entries` from new claims must read
+  `gateway.transcript_entries`. Verifiers from earlier releases refuse a 1.1
+  claim as `CLAIM_MALFORMED`, since they forbid the new fields, so upgrade
+  verifiers before gateways. While `model` is omitted a 1.1 claim is still not a
+  complete TRACE record; `trace_omitted` says so, `cmcp_verify` returns it on
+  its result and `cmcp verify` prints it. `cmcp_version` is required: a claim
+  without one is malformed rather than read as either version. A 1.1 claim
+  without an RFC 8785 form, such as one carrying an integer beyond 2^53 - 1, is
+  `CLAIM_MALFORMED`; before, verifying one raised. `trace_omitted` is a set,
+  explicit `null` for a 1.1 member is refused, and the JSON Schema now enforces
+  both, the exact omitted fields, and the JCS integer range. The schema also
+  gains the `azure-cvm-sev-snp` platform the runtime already emits.
+
+  The model and the schema now accept the same claims, for 1.0 as for 1.1: the
+  claim models validate strictly (before, `true` passed as a count and `"1"` as
+  a number), integer members such as counts stay within ±(2^53 - 1) (in a 1.1
+  claim every integer does, free-form evidence included; 1.0 free-form evidence
+  is not bounded, since its sorted-key form holds any integer), `null` is
+  refused outside `cross_boundary_events`, `signature`, `catalog_exceptions`
+  and `catalog.drift_detected` are required, and the schema requires
+  `gateway_version`, `sequence_number` and `cnf.jwk.crv`/`x`, which the model
+  always did. cMCP's producer dumped typed models with absent members left out,
+  so its claims met the type, `null` and required-member rules. Its integers
+  did not always: a configured `kill_switch.window_seconds` or
+  `kill_switch.min_calls` above 2^53 - 1 was signed as is, and such a claim is
+  now refused. The config now refuses those values, and `true`, at startup,
+  rather than letting every session close fail on a claim it cannot sign. Both
+  canonical forms refuse a `cmcp_version` other than 1.0 or 1.1 (a receipt,
+  which has none, keeps the 1.0 form), and `verify_kill_switch_refusal` reports
+  such a claim instead of raising.
+
+  The verifiers take native Python objects, so a claim must be a JSON document:
+  a container that contains itself, nesting deeper than 64 levels, a member name
+  that is not a string, or a value JSON cannot hold (such as `bytes`, a `set`,
+  `NaN` or `Infinity`, which the model let through in free-form evidence) is
+  refused as `CLAIM_MALFORMED` by `verify_trace_claim` before the schema is
+  credited, and reported as an error by `verify_kill_switch_refusal`; before,
+  each could raise, and a 1.0 claim signed over `NaN` verified. cMCP's 1.0
+  producer could sign `NaN` or `Infinity` placed in free-form evidence; such a
+  claim was not interoperable JSON, and is now refused. A container
+  shared by several members is still accepted, but more than 10,000 values
+  repeated through shared containers are refused, since the JSON form repeats
+  them and `[x, x]` nested 40 deep is 2^41 values. A tuple is read as the array
+  it serializes to. Both 1.0 serializers now refuse `NaN` and `Infinity`.
+  `cmcp verify` reads claim and audit bundle files as strict JSON: a repeated
+  object member, `NaN`, `Infinity` or a number that overflows is refused, since
+  two parsers could read such a file differently.
+
 ### Fixed
 
 - Gateway audit records now distinguish responses inspected successfully (`pass`)
@@ -36,17 +112,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names, vocabulary, historical entries and session-start `n/a` remain unchanged
   (#764).
 
+- **Standard MCP clients could not connect.** `/mcp` answered the
+  `notifications/initialized` notification with a 404 `Method not found`, which
+  the official TypeScript SDK treats as a failed handshake. The four client
+  notifications every negotiated revision defines (`initialized`, `cancelled`,
+  `progress`, `roots/list_changed`) now get 202 with no body when their params
+  fit the schema: `cancelled` needs a `requestId`, and `progress` needs a
+  `progressToken` and a `progress`, where ids and tokens are a string or an
+  integer, as MCP requires, and numbers are finite. `requestId` is required because 2025-11-25
+  made it optional only for tasks. They are accepted and not acted on: a cancel,
+  or a closed connection, does not stop a call already sent upstream, which MCP
+  allows, so the call is recorded as it completed. Any other message without an
+  `id` is refused with 400 `Invalid Request`, `notifications/tasks/status`
+  included, since `initialize` advertises no `tasks` capability; before, a
+  `tools/call` without an `id` ran the tool. `method` must be a non-empty string and
+  `params`, when present, an object, for requests and notifications alike;
+  before, a message with no `method` was answered `Method not found` and a
+  non-object `params` on `tools/list` was ignored. A request id must be a string
+  or an integer: `"id": null` and fractional ids are refused with 400
+  `Invalid Request` before dispatch (MCP excludes null; before, `"id": null` ran
+  the request). A huge integer id is accepted and never converted to a float.
+
+- Defer sealed signing-key provisioning/unseal until all `run_startup` checks
+  succeed (#782). A rejected policy, identity or store configuration no longer
+  leaves a newly sealed key bound to rejected inputs. Port binding happens later
+  and is outside this boundary. Earlier validation errors now take precedence
+  over final provisioning and unseal errors. Failed startup releases the sealed-key
+  store lock. Clarify the empty-owner-password access boundary.
+
 - **The test suite could write to the developer's TPM.** With tpm2-pytss
   installed, tests that expected the degraded path opened the default TCTI and
   defined and extended the measurement index on the machine's real TPM. The
   suite now refuses any ESAPI context that is not a simulator.
 - `sink_policy.tool_max_sensitivity` was measured as its printed form, in YAML
   order, so reordering the tools changed the configuration digest. It is now
-  measured as a mapping; the digest changes once for deployments that set
-  `sink_policy`.
+  measured as a mapping. The new measured sealing settings change the config
+  digest for every deployment on upgrade; deployments setting `sink_policy`
+  also receive this mapping correction.
+
+- **Dev mode crashed on machines with a TPM it could not use.** `provider: auto`
+  picked the TPM whenever `/dev/tpm0` or `/dev/tpmrm0` existed, even when the
+  user could not open it or no TPM tooling was installed, and startup aborted with
+  `ATTESTATION_REPORT_UNAVAILABLE`. Detection now reads the SHA-256 PCRs 0-7 the
+  report quotes, through the same function and backend (ESAPI on the default
+  TCTI, or `tpm2_pcrread`). The TSS picks the device as it will later, and a
+  configured TCTI is used for that read. Detection only asks when `/dev/tpm0` or
+  `/dev/tpmrm0` exists: a TPM reached only through a TCTI with no local device
+  node, such as a `swtpm` socket, is not detected. A TPM that cannot give that
+  read is skipped. Dev mode falls back to software-only and logs why,
+  auto-detection moves on to the next provider, and production and an explicit
+  `provider: tpm` still refuse to start, now naming the reason. A TPM that reads
+  only SHA-1 is now refused at detection. A dead TPM is now reported as
+  `ATTESTATION_PROVIDER_UNSUPPORTED` at detection.
+- **A malformed `tpm2_pcrread` output can no longer become a measurement.** The
+  parser took any line shaped like `N : 0x...`, so short digests, a repeated or
+  missing PCR, or values from another bank were measured. It now takes PCRs
+  0-7 of the read bank exactly once each, at the bank's digest size, and the
+  ESAPI path checks the same count and size.
 
 ### Security
 
+- **Production could start on a software-only report from a hardware
+  provider.** Detection refused `provider: software-only` outside dev mode, but a
+  TPM read through tpm2-pytss could still return a report downgraded to
+  software-only, after a quote that failed or after the SHA-256 read failed and
+  SHA-1 answered, and the gateway ran on it. Startup now refuses any
+  software-only report outside dev mode with `ATTESTATION_NOT_HARDWARE_BACKED`,
+  naming the provider and the `measurement_note`. In dev mode such a report
+  still runs and says so. A production gateway on `tpm2_pcrread` alone, which
+  makes no quote, stops earlier, as before: extending the measurement NV index
+  needs tpm2-pytss, so it exits with `MEASUREMENT_UNAVAILABLE`. A TPM that stops
+  answering between detection and the report fails with
+  `ATTESTATION_REPORT_UNAVAILABLE`, as before.
 - **The operator token was measured.** Only the bearer token was excluded from
   the measured configuration, so `CMCP_OPERATOR_TOKEN` fed the gateway digest
   (since #629): rotating it changed the digest, and a digest over it reached the
@@ -116,6 +253,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Enforce canonical unpadded base64url in `cmcp_runtime.agent_manifest._b64url_decode`
+  (rejecting `len % 4 == 1` and non-zero trailing bits), reject private JWK key
+  material in Agent Manifest trust anchors and catalog `publisher_jwk` entries,
+  reject duplicate JSON object keys across `mcp/server.py`, `catalog/loader.py`,
+  `agent_manifest.py`, and `inspection/pipeline.py`, and reject non-finite
+  floats and integers outside the RFC 8785 safe-integer range in `mcp/proxy.py`
+  (#798).
 - An Agent Manifest that lists its tools in `tool_manifest.tools` could never
   bind: cMCP handed the SDK its sealed catalog digest, and from agent-manifest
   0.13 the SDK compares `catalog_hash` with the Merkle root of that list. Such a

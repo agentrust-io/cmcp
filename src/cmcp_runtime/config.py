@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from cmcp_runtime.audit.trace_claim import MAX_SAFE_INTEGER
 from cmcp_runtime.errors import ConfigError
 from cmcp_runtime.session.state import COMPLIANCE_DOMAINS, SENSITIVITY_ORDER
 from cmcp_runtime.sink_policy import SinkPolicy
@@ -276,6 +277,15 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _claim_count(value: Any) -> bool:
+    """A positive integer a signed claim can carry: not a bool, at most 2^53 - 1."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 < value <= MAX_SAFE_INTEGER
+    )
+
+
 def _check_no_traversal(field_name: str, path_str: str) -> None:
     """Reject non-string paths and '..' components (CONF-004)."""
     if not isinstance(path_str, str):
@@ -357,14 +367,14 @@ def load_config(path: str) -> Config:
     if not isinstance(ks_enabled, bool):
         raise ConfigError("kill_switch.enabled must be a boolean")
     ks_window = ks_raw.get("window_seconds", 300)
-    if not isinstance(ks_window, int) or ks_window <= 0:
-        raise ConfigError("kill_switch.window_seconds must be a positive integer")
+    if not _claim_count(ks_window):
+        raise ConfigError("kill_switch.window_seconds must be a positive integer up to 2^53 - 1")
     ks_threshold = ks_raw.get("deny_rate_threshold", 0.9)
     if not isinstance(ks_threshold, int | float) or not (0.0 < ks_threshold <= 1.0):
         raise ConfigError("kill_switch.deny_rate_threshold must be a float in (0, 1]")
     ks_min_calls = ks_raw.get("min_calls", 10)
-    if not isinstance(ks_min_calls, int) or ks_min_calls <= 0:
-        raise ConfigError("kill_switch.min_calls must be a positive integer")
+    if not _claim_count(ks_min_calls):
+        raise ConfigError("kill_switch.min_calls must be a positive integer up to 2^53 - 1")
 
     sens_raw = raw.get("sensitivity", {})
     if sens_raw is None:

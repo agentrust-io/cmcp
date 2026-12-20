@@ -44,10 +44,11 @@ Production deployments must not start if no hardware TEE is available. The `DEVE
 
 #### TPM (Medium Assurance)
 
-Detection conditions (any of):
-- `/dev/tpm0` exists and is readable by the runtime process, OR
-- `/dev/tpmrm0` exists and is readable by the runtime process (resource manager interface), OR
-- A vTPM device is detected via the TSS2 ESAPI device enumeration call `Esys_GetCapability(TPMS_CAPABILITY_DATA)` returning at least one TPM device handle.
+Detection conditions (all of):
+- `/dev/tpm0` or `/dev/tpmrm0` exists. A TPM reachable only through a configured TCTI with no local device node, such as a `swtpm` socket, is not detected.
+- The backend the report uses reads PCRs 0 through 7 from the SHA-256 bank: eight digests of 32 bytes each. The backend is `tpm2-pytss` ESAPI on the default TCTI when that package is installed, `tpm2_pcrread` otherwise; detection and the report use the same one. A TPM that reads only SHA-1 is not detected.
+
+When a device node exists but the read fails, the reason is logged in development mode and named in the startup error otherwise; a device node this user cannot read and write is named as a possible cause.
 
 What goes in `attestation_report.measurement`:
 
@@ -55,9 +56,11 @@ What goes in `attestation_report.measurement`:
 measurement = SHA-256(PCR0 || PCR1 || PCR2 || PCR3 || PCR4 || PCR5 || PCR6 || PCR7)
 ```
 
-Each PCR value is the raw 32-byte SHA-256 digest read from the TPM. Concatenation is in bank index order (0 through 7), no separators. The result is a 32-byte SHA-256 digest encoded as lowercase hex. The PCR bank used is SHA-256. If the platform only offers a SHA-1 bank, the runtime logs a warning and uses SHA-1 PCR values zero-extended to 32 bytes before hashing; this is noted in `attestation_report.measurement_note: "sha1-bank-fallback"`.
+Each PCR value is the raw 32-byte SHA-256 digest read from the TPM. Concatenation is in bank index order (0 through 7), no separators. The result is a 32-byte SHA-256 digest encoded as lowercase hex. The PCR bank used is SHA-256. If the SHA-256 read fails after detection and the SHA-1 bank reads, the report concatenates the raw 20-byte SHA-1 values instead, logs a warning, and is downgraded to `provider: "software-only"` with `attestation_report.measurement_note: "sha1-bank-fallback"`.
 
-Quote generation: the gateway calls `TPM2_Quote` with `qualifying_data` set to the first 32 bytes of the §3.3 nonce: the `JWK_thumbprint(tee_public_key)`: because TPM `qualifying_data` carries a single digest. A verifier re-derives the thumbprint from `cnf.jwk.x` and checks it against the quote's `qualifying_data`. The quote and its signature are stored in `attestation_report.raw_evidence` (base64-encoded) for verifier use.
+Quote generation: the gateway calls `TPM2_Quote` with `qualifying_data` set to the first 32 bytes of the §3.3 nonce: the `JWK_thumbprint(tee_public_key)`: because TPM `qualifying_data` carries a single digest. A verifier re-derives the thumbprint from `cnf.jwk.x` and checks it against the quote's `qualifying_data`. The quote and its signature are stored in `attestation_report.raw_evidence` (base64-encoded) for verifier use. A report without a quote, from the `tpm2_pcrread` backend or after a quote that failed, is an unsigned PCR read: it is downgraded to `provider: "software-only"` with `measurement_note: "tpm-pcr-read-unsigned"`.
+
+A gateway outside development mode refuses to start on any `software-only` report, whichever provider produced it (section 1.3).
 
 #### SEV-SNP (High Assurance)
 
@@ -113,6 +116,7 @@ When `CMCP_DEV_MODE=1` is set and no hardware TEE is detected:
 ```
 
 Rules:
+- Outside development mode the gateway refuses to start on a `software-only` report, including one a hardware provider downgraded (section 1.2), with `ATTESTATION_NOT_HARDWARE_BACKED`. A TPM read through `tpm2_pcrread` alone stops earlier, with `MEASUREMENT_UNAVAILABLE`: extending the gateway measurement into the NV index needs `tpm2-pytss`.
 - TRACE Claims with `attestation_assurance: "none"` must not be used for compliance purposes.
 - The runtime logs a prominent warning at startup: `"WARNING: running in software-only mode. TRACE Claims have no hardware attestation and cannot be used for compliance."`.
 - Signing still occurs (the ephemeral Ed25519 key is generated in normal process memory), but the signature only proves the claim was not tampered with after issuance -- it provides no hardware-backed assurance of the enclave's integrity.
@@ -361,7 +365,7 @@ Opt-in with `attestation.seal_signing_key`, on the `tpm` provider only, which ha
 
 **What the key is sealed under.** The Ed25519 seed is sealed with `TPM2_Create` under `TPM2_PolicyNV(gate == digest)`, where `digest` is the gateway measurement digest and the gate is an ordinary owner NV index (`0x01500433`, next to the measurement index). It is not sealed to the measurement index itself: that index is a `TPM_NT_EXTEND` chain that moves on every start, so a policy over it matches one start only. It is not sealed to PCRs either (see "Not covered" below).
 
-**One start.** The public key is read from the store first, since the attestation nonce and the certify pair around the measurement extend commit it. After the extend, the gateway writes the computed digest into the gate, unseals, and overwrites the gate with a sentinel. Between starts the gate holds the sentinel, so a process with TPM access has to write the gate itself, with owner authorization, to unseal.
+**One start.** The public key is read from the store first, since the attestation nonce and the certify pair around the measurement extend commit it. After measurement and attestation, the gateway validates policy, catalog and identity and opens the configured stores. Only then does it provision or unseal. To unseal, it writes the computed digest into the gate, unseals, and overwrites the gate with a sentinel. Between starts the gate holds the sentinel, so a process with TPM access has to write the gate itself, with owner authorization, to unseal.
 
 **State.** The store (`attestation.sealed_key_dir`) holds the public key and the blobs: the one for the current digest and the one before it. Nothing in it is secret. A lock file keeps a second process off the same store, and a second store on the same TPM cannot provision because the gate already exists, so there is one sealed gateway per TPM. The storage parent is recreated from a fixed template on each use and never made persistent, and the sessions that carry the seed are salted with it and encrypt that parameter.
 
@@ -443,17 +447,45 @@ definition_hash = lowercase_hex(SHA-256(canonical_json(approved_definition)))
 ```
 
 `canonical_json` uses RFC 8785 (sorted keys, no insignificant whitespace).
+Older cMCP versions used Python's ASCII-escaped JSON serialization for these
+hashes. Pinned catalog and definition hashes containing non-ASCII text, certain
+numbers, or keys ordered differently by JCS may therefore change. Stored
+`definition_hash` values must be regenerated first, then the catalog pin
+recomputed; see the upgrade sequence in Section 5.4. TRACE Claims are not
+reissued: the signed `cmcp_version` selects a claim's canonical form (RFC 8785
+for 1.1, the earlier form for 1.0), so claims already signed keep verifying.
+Stored audit-chain entry hashes are unchanged by this transition. Although RFC
+8785 Appendix B Note 1 permits integers outside the IEEE 754 safe-integer range
+when implementations agree, the runtime's `rfc8785` library enforces the I-JSON
+safe-integer range (`-(2^53 - 1)` through `2^53 - 1`); a catalog whose
+`approved_definition` or entry fields contain an integer of `2^53` or more (for
+example `"maximum": 9223372036854775807`) is refused at load time with
+`ConfigError`.
 
 ### 5.2 Catalog Hash Computation
 
 The catalog hash that goes into `tool_catalog.hash` in the TRACE Claim:
 
 ```
-sorted_entries = sort(entries, key=tool_name, order=lexicographic_ascending)
+sorted_entries = sort(entries, key=tool_name, order=unicode_code_point_ascending)
 catalog_hash = lowercase_hex(SHA-256(canonical_json(sorted_entries)))
 ```
 
 Only the `entries` array (sorted) is hashed, not the `catalog_version` or `updated_at` fields. This ensures the catalog hash is stable across metadata-only updates.
+
+Compare `tool_name` as a sequence of Unicode code points, without locale
+collation, case folding, or normalization. At the first differing code point,
+the smaller numeric value sorts first; a proper prefix sorts before the longer
+name. This entry-array order preserves the Python runtime's existing behavior.
+It is separate from RFC 8785's UTF-16 ordering of object member names: JCS does
+not reorder array elements. Implementations using UTF-16 strings must compare
+decoded code points rather than relying on their default string comparator.
+For example, `tool_\uff5a` sorts before `tool_\U00010000` under this rule;
+UTF-16 code-unit ordering would reverse them and change the catalog hash.
+The two-entry interoperability control is in
+`tests/unit/test_catalog_jcs_hashes.py`. This clarification does not authorize
+changing existing catalog pins or bypassing the canonical-byte transition
+requirements described above.
 
 At enclave startup, the runtime:
 1. Loads the catalog document from the configured path.
@@ -507,14 +539,22 @@ A tool that appears in `tools/list` from a server but is absent from the catalog
 The catalog does not support hot-reload in Phase 1. Updates require:
 
 1. Edit the catalog document: add, modify, or remove `entries`.
-2. Recompute `definition_hash` for any modified `approved_definition`.
+2. Recompute `definition_hash` for every entry whose `approved_definition` was modified. When upgrading across the RFC 8785 transition, also recompute it for every stored entry whose canonical bytes change under RFC 8785, even if its `approved_definition` is unchanged (see the upgrade sequence below). The loader recomputes each hash and refuses an entry whose stored `definition_hash` differs, with `definition_hash mismatch`.
 3. Commit the updated catalog to version control. This creates an auditable record of who approved the change and when.
-4. Compute the new `catalog_hash` locally and record it in the commit message or PR description for pre-deployment verification.
+4. Only after every stored `definition_hash` is correct, compute the new `catalog_hash` locally, update the pinned `CMCP_CATALOG_HASH`, and record the value in the commit message or PR description for pre-deployment verification. The catalog hash covers the stored `definition_hash` fields, so a value computed before step 2 is stale.
 5. Deploy the new runtime configuration. This requires an enclave restart.
 6. On restart, the gateway loads the new catalog and checks it against the pinned `CMCP_CATALOG_HASH`. Subsequent TRACE Claims will contain the new `tool_catalog.hash`. The catalog is not part of the gateway measurement, which covers code, policy and configuration, so no hardware report or NV index commits it; a verifier checks it through `tool_catalog.hash` and its approved hashes.
 7. Verify: after startup, call `GET /v1/status` which returns the active `catalog_hash`. Confirm it matches the expected value from step 4.
 
 There is no partial catalog update. The entire catalog is replaced atomically at restart. This prevents a TOCTOU window between loading individual tool definitions.
+
+#### Upgrade sequence across the RFC 8785 (JCS) transition
+
+Operators moving from a release that hashed ASCII-escaped Python JSON to RFC 8785 must run these in order:
+
+1. **Regenerate every affected `definition_hash`.** An unchanged `approved_definition` can hash differently under RFC 8785 when it contains non-ASCII text, numbers that JCS formats differently (for example `1.0`, `1e-07`, or `1e16`), or object keys whose UTF-16 code-unit order differs from code-point order. Its legacy stored hash then fails `load_catalog` with `definition_hash mismatch`. Recompute the hash of every stored entry with `rfc8785` (see `docs/tutorials/tool-catalog-authoring.md`) and replace the stored value. Entries whose canonical bytes are unchanged keep the same hash, so recomputing all of them is safe.
+2. **Recompute and repin the catalog hash.** With step 1 complete, compute `catalog_hash` as in Section 5.2 and update `CMCP_CATALOG_HASH` (and any attestation policy pin of `tool_catalog.hash`), then complete the remaining procedure steps above (commit, deploy, restart, verify). Do not compute the pin before step 1.
+3. **TRACE Claims need no reissue.** Repinning updates only the tool catalog. A claim's signed `cmcp_version` selects the bytes its signature covers: RFC 8785 for 1.1, the earlier sorted-key form for 1.0. Claims already signed as 1.0 keep verifying, and kill-switch receipt `claim_digest` values computed over them still match. New claims are issued as 1.1.
 
 ---
 
