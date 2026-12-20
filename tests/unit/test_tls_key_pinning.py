@@ -38,6 +38,13 @@ _CA = (
     .not_valid_before(_NOW - datetime.timedelta(minutes=5))
     .not_valid_after(_NOW + datetime.timedelta(hours=2))
     .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+    # What X.509 strict verification requires of a CA, as a real CA sets it.
+    .add_extension(x509.KeyUsage(
+        digital_signature=False, content_commitment=False, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=True, crl_sign=True,
+        encipher_only=False, decipher_only=False), critical=True)
+    .add_extension(x509.SubjectKeyIdentifier.from_public_key(_CA_KEY.public_key()),
+                   critical=False)
     .sign(_CA_KEY, hashes.SHA256())
 )
 
@@ -56,6 +63,12 @@ def _cert(key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
             [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
             critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(_CA_KEY.public_key()),
+                       critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                       critical=False)
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
+                       critical=False)
         .sign(_CA_KEY, hashes.SHA256())
     )
 
@@ -100,8 +113,13 @@ def servers(tmp_path, monkeypatch):
     }
     bundle = tmp_path / "ca.pem"  # only the CA is trusted, as in a real deployment
     bundle.write_bytes(_CA.public_bytes(serialization.Encoding.PEM))
-    monkeypatch.setattr(tls_pinning, "default_ssl_context",
-                        lambda: ssl.create_default_context(cafile=str(bundle)))
+    def strict() -> ssl.SSLContext:
+        # As Python 3.13 (and current 3.11, 3.12) verifies by default: X.509 strict.
+        context = ssl.create_default_context(cafile=str(bundle))
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
+        return context
+
+    monkeypatch.setattr(tls_pinning, "default_ssl_context", strict)
     yield made
     for s in made.values():
         s.server.shutdown()
