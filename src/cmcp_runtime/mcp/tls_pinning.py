@@ -137,9 +137,15 @@ def matched_pin(
     return None
 
 
+def pin_key(pin: str) -> str:
+    """*pin* as pins are compared: without its optional base64 '=' padding, so
+    a padded and an unpadded spelling of one digest are the same pin."""
+    return pin.rstrip("=")
+
+
 def fingerprints_equal(a: str, b: str) -> bool:
     """Constant-time fingerprint compare, tolerant of optional base64 '=' padding."""
-    return hmac.compare_digest(a.rstrip("="), b.rstrip("="))
+    return hmac.compare_digest(pin_key(a), pin_key(b))
 
 
 def default_ssl_context() -> ssl.SSLContext:

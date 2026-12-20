@@ -123,7 +123,7 @@ A key pin survives a certificate renewal only if the renewal keeps the key. Some
 3. Switch the server to the next key.
 4. Make the next pin the current one, remove the old pin, and roll the catalog out again.
 
-Up to four backup pins are allowed. A backup pin is as trusted as the current one, so keep its private key as carefully.
+Up to four backup pins are allowed, each a different key: cMCP refuses a catalog whose backup repeats the current pin or another backup, ignoring base64 `=` padding as it does when matching, and backups need the current pin itself set (not the placeholder). A backup pin is as trusted as the current one, so keep its private key as carefully.
 
 After updating `catalog.json`, recompute the catalog hash (the fingerprint of the whole catalog) and set `CMCP_CATALOG_HASH`.
 

@@ -206,6 +206,41 @@ def _catalog(tmp_path, **server_changes):
     return str(path)
 
 
+def test_an_unpadded_primary_and_its_padded_backup_are_one_pin(tmp_path):
+    from cmcp_runtime.catalog.loader import load_catalog
+    from cmcp_runtime.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="repeats tls_fingerprint"):
+        load_catalog(_catalog(tmp_path, tls_fingerprint="SHA256:" + "B" * 43,
+                              next_tls_fingerprints=["SHA256:" + "B" * 43 + "="]))
+
+
+@pytest.mark.parametrize("primary", ["SHA256:" + "A" * 43 + "=", "SHA256:" + "A" * 43, None])
+def test_backup_pins_need_a_pinned_primary(tmp_path, primary):
+    from cmcp_runtime.catalog.loader import load_catalog
+    from cmcp_runtime.errors import ConfigError
+
+    path = _catalog(tmp_path, tls_fingerprint=primary,
+                    next_tls_fingerprints=["SHA256:" + "C" * 43 + "="])
+    if primary is None:
+        import json
+        import pathlib
+
+        file = pathlib.Path(path)
+        entries = json.loads(file.read_text())
+        del entries[0]["server"]["tls_fingerprint"]
+        file.write_text(json.dumps(entries))
+    with pytest.raises(ConfigError, match="needs a pinned tls_fingerprint|schema violation"):
+        load_catalog(path)
+
+
+def test_pin_key_is_what_the_matcher_compares():
+    padded, bare = "SHA256:" + "B" * 43 + "=", "SHA256:" + "B" * 43
+    assert tls_pinning.pin_key(padded) == tls_pinning.pin_key(bare)
+    assert tls_pinning.fingerprints_equal(padded, bare)
+    assert tls_pinning.pin_key("SHA256:" + "C" * 43) != tls_pinning.pin_key(bare)
+
+
 def test_backup_pins_load(tmp_path):
     from cmcp_runtime.catalog.loader import load_catalog
 
@@ -221,6 +256,11 @@ def test_backup_pins_load(tmp_path):
         (["SHA256:" + c * 43 + "=" for c in "CDEFG"], "schema violation"),
         (["md5:abc"], "schema violation"),
         (["SHA256:" + "C" * 43 + "="] * 2, "schema violation"),
+        # The same pin with and without its padding: the matcher takes them as one.
+        (["SHA256:" + "B" * 43], "repeats tls_fingerprint"),
+        (["SHA256:" + "C" * 43 + "=", "SHA256:" + "C" * 43], "lists one pin twice"),
+        (["SHA256:" + "C" * 43 + "=", "SHA256:" + "D" * 43, "SHA256:" + "D" * 43 + "="],
+         "lists one pin twice"),
     ],
 )
 def test_bad_backup_pins_are_refused(tmp_path, pins, message):
