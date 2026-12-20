@@ -37,6 +37,20 @@ EGRESS_CONTEXT_DEFAULTS: dict[str, Any] = {
 }
 
 
+def rule_name(policy: str) -> str:
+    """A policy's name as policy_rule_matched writes it: ``%`` and ``+`` escaped
+    (``%25``, ``%2B``), so ``+`` only ever separates names and an ``@id`` of
+    ``a+b`` is not the two policies ``a`` and ``b``."""
+    return policy.replace("%", "%25").replace("+", "%2B")
+
+
+def joined_rules(*rules: str | None) -> str | None:
+    """policy_rule_matched values (each names, escaped, joined with ``+``) as
+    one: every name in them, once, sorted. None when there is none."""
+    names = sorted({name for rule in rules if rule for name in rule.split("+")})
+    return "+".join(names) or None
+
+
 @dataclass
 class PolicyDecision:
     """Result of a Cedar policy evaluation."""
@@ -192,11 +206,11 @@ class PolicyEvaluator:
     def _rule_for(self, policy_ids: tuple[str, ...]) -> str | None:
         """The policies that decided, as policy_rule_matched records them
         (docs/spec/attestation.md): each policy's ``@id`` annotation, or the id
-        Cedar gave it by position (``policy0``, ...) when it has none, sorted
-        (Cedar reports them in no set order) and joined with ``+``. None when
-        no policy matched (a default deny)."""
-        names = sorted({self._annotations.get(pid, {}).get("id") or pid for pid in policy_ids})
-        return "+".join(names) or None
+        Cedar gave it by position (``policy0``, ...) when it has none, escaped
+        (rule_name), sorted (Cedar reports them in no set order) and joined with
+        ``+``. None when no policy matched (a default deny)."""
+        return joined_rules(*(
+            rule_name(self._annotations.get(pid, {}).get("id") or pid) for pid in policy_ids))
 
     def evaluate(self, context: dict[str, Any]) -> PolicyDecision:
         """

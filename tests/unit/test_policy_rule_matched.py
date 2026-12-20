@@ -25,7 +25,7 @@ POLICIES = (
 )
 
 
-def _proxy(policy: str):
+def _proxy(policy: str, mode: EnforcementMode = EnforcementMode.ENFORCING):
     """A proxy whose catalog holds every tool these tests call, so each call
     reaches the policy (an unknown tool stops at the catalog first)."""
     from unittest.mock import patch
@@ -35,7 +35,7 @@ def _proxy(policy: str):
     from cmcp_runtime.session.state import SessionState
     from tests.unit.conftest import wire_mock_gateway
 
-    cfg = _make_config()
+    cfg = _make_config(mode)
     chain = AuditChain("sess-rule")
     with patch("cmcp_runtime.mcp.proxy.MCPGateway"), \
          patch("cmcp_runtime.mcp.proxy.MCPResponseScanner"):
@@ -96,3 +96,60 @@ async def test_the_audit_chain_records_a_deny_by_policy_not_by_message(tool, rul
     assert result.allowed is False
     denied = [e for e in chain.entries if e.policy_decision == "deny"][-1]
     assert denied.policy_rule_matched == rule  # not "Policy denied tool call: ..."
+
+
+EGRESS_ONLY = (
+    '@id("allow-lookup")\n'
+    'permit (principal, action == Action::"Lookup", resource);\n'
+    "\n"
+    '@id("egress-stop")\n'
+    'forbid (principal, action == Action::"Lookup", resource) when { context.egress };\n'
+)
+BOTH = EGRESS_ONLY + (
+    "\n"
+    '@id("ingress-stop")\n'
+    'forbid (principal, action == Action::"Lookup", resource) unless { context.egress };\n'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [EnforcementMode.ADVISORY, EnforcementMode.SILENT])
+@pytest.mark.parametrize("policy, rule", [
+    (EGRESS_ONLY, "egress-stop"),  # the egress forbid, not the ingress permit
+    (BOTH, "egress-stop+ingress-stop"),  # both phases would deny: both
+])
+async def test_an_advisory_deny_names_the_policies_that_would_have_denied(mode, policy, rule):
+    proxy, chain = _proxy(policy, mode)
+    result = await proxy.call_tool("c1", "lookup", {})
+    assert result.allowed is True and result.would_have_denied is True
+    [entry] = [e for e in chain.entries if e.entry_type == "tool_call"]
+    assert entry.policy_decision == "advisory_deny"
+    assert entry.policy_rule_matched == rule
+
+
+@pytest.mark.asyncio
+async def test_an_egress_deny_names_the_egress_policy_when_enforcing():
+    proxy, chain = _proxy(EGRESS_ONLY)
+    result = await proxy.call_tool("c1", "lookup", {})
+    assert result.allowed is False
+    [denied] = [e for e in chain.entries if e.policy_decision == "deny"]
+    assert denied.policy_rule_matched == "egress-stop"
+
+
+def test_rule_names_are_unambiguous():
+    from cmcp_runtime.policy.evaluator import joined_rules, rule_name
+
+    one = (
+        '@id("a+b")\n'
+        'permit (principal, action == Action::"Lookup", resource);\n'
+    )
+    two = (
+        '@id("a")\npermit (principal, action == Action::"Lookup", resource);\n\n'
+        '@id("b")\npermit (principal, action == Action::"Lookup", resource);\n'
+    )
+    config = _make_config()
+    assert PolicyEvaluator(_bundle(one), config).evaluate(CONTEXT).rule_matched == "a%2Bb"
+    assert PolicyEvaluator(_bundle(two), config).evaluate(CONTEXT).rule_matched == "a+b"
+    assert rule_name("100%+x") == "100%25%2Bx"
+    assert joined_rules("b+a", None, "a", "c") == "a+b+c"
+    assert joined_rules(None, None) is None
