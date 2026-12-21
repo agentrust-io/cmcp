@@ -448,11 +448,12 @@ definition_hash = lowercase_hex(SHA-256(canonical_json(approved_definition)))
 
 `canonical_json` uses RFC 8785 (sorted keys, no insignificant whitespace).
 Older cMCP versions used Python's ASCII-escaped JSON serialization for these
-hashes and TRACE claim signatures. Existing claims or pinned catalog and
-definition hashes containing non-ASCII text, certain numbers, or keys ordered
-differently by JCS may therefore change. Stored `definition_hash` values must be
-regenerated first, then the catalog pin recomputed, and affected signed TRACE
-Claims reissued as a separate step; see the upgrade sequence in Section 5.4.
+hashes. Pinned catalog and definition hashes containing non-ASCII text, certain
+numbers, or keys ordered differently by JCS may therefore change. Stored
+`definition_hash` values must be regenerated first, then the catalog pin
+recomputed; see the upgrade sequence in Section 5.4. TRACE Claims are not
+reissued: the signed `cmcp_version` selects a claim's canonical form (RFC 8785
+for 1.1, the earlier form for 1.0), so claims already signed keep verifying.
 Stored audit-chain entry hashes are unchanged by this transition. Although RFC
 8785 Appendix B Note 1 permits integers outside the IEEE 754 safe-integer range
 when implementations agree, the runtime's `rfc8785` library enforces the I-JSON
@@ -553,7 +554,7 @@ Operators moving from a release that hashed ASCII-escaped Python JSON to RFC 878
 
 1. **Regenerate every affected `definition_hash`.** An unchanged `approved_definition` can hash differently under RFC 8785 when it contains non-ASCII text, numbers that JCS formats differently (for example `1.0`, `1e-07`, or `1e16`), or object keys whose UTF-16 code-unit order differs from code-point order. Its legacy stored hash then fails `load_catalog` with `definition_hash mismatch`. Recompute the hash of every stored entry with `rfc8785` (see `docs/tutorials/tool-catalog-authoring.md`) and replace the stored value. Entries whose canonical bytes are unchanged keep the same hash, so recomputing all of them is safe.
 2. **Recompute and repin the catalog hash.** With step 1 complete, compute `catalog_hash` as in Section 5.2 and update `CMCP_CATALOG_HASH` (and any attestation policy pin of `tool_catalog.hash`), then complete the remaining procedure steps above (commit, deploy, restart, verify). Do not compute the pin before step 1.
-3. **Reissue and re-sign affected TRACE Claims, separately.** Repinning updates only the tool catalog. It cannot change a TRACE Claim that was already issued and signed: that claim's signature covers the legacy canonical bytes, and a verifier running RFC 8785 rejects it whenever those bytes differ. Each affected claim (non-ASCII text, affected numbers, or reordered keys in the signed body) must be re-emitted and re-signed under RFC 8785 with the signing key that matches its `cnf.jwk`; if that key is no longer available, the claim stays a legacy record that does not verify under RFC 8785. Digests computed over a claim's canonical bytes, such as `prev_claim_hash` links and kill-switch receipt `claim_digest` values, change with it. Claims whose canonical bytes are identical under both serializations remain valid. Neither the catalog procedure nor an enclave restart performs this step.
+3. **TRACE Claims need no reissue.** Repinning updates only the tool catalog. A claim's signed `cmcp_version` selects the bytes its signature covers: RFC 8785 for 1.1, the earlier sorted-key form for 1.0. Claims already signed as 1.0 keep verifying, and kill-switch receipt `claim_digest` values computed over them still match. New claims are issued as 1.1.
 
 ---
 
