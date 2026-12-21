@@ -275,10 +275,11 @@ def test_kill_switch_refusal_reports_uncanonicalizable_claim():
         "claim_digest": "sha256:" + "0" * 64,
     }
     claim = {
+        "cmcp_version": "1.1",
         "gateway": {"session_id": "sess-001", "kill_switch_triggered": True},
         "overflow_int": 9223372036854775807,
         "signature": "AAAA",
     }
     res = verify_kill_switch_refusal(receipt, claim)
     assert not res.valid
-    assert "claim cannot be canonicalized" in res.errors
+    assert any("claim cannot be canonicalized" in e for e in res.errors)
