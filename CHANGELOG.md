@@ -19,6 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `server.next_tls_fingerprints` in the catalog: up to four backup pins the
+  gateway accepts as well as `tls_fingerprint`, so a planned key rotation needs
+  no catalog change when the server switches keys. A backup that repeats
+  `tls_fingerprint` or another backup is refused at load, compared as the
+  gateway matches pins (base64 `=` padding ignored), as are backups without a
+  pinned `tls_fingerprint` (absent or the placeholder), which nothing would
+  check. See
+  `docs/tutorials/tls-pinning.md`.
+
+- `cmcp catalog generate` builds `catalog.json` from what your MCP servers
+  advertise, asking them the way the gateway does, with the operator's
+  decisions (compliance domain, sensitivity, BAA, exclusions, per-tool
+  overrides) from a servers file. It pins the TLS key (or, with `cert-pinned`,
+  the certificate) or stdio binary each server presented, or verifies an
+  expected one, with backup pins for a key rotation; prints every tool it adds;
+  writes only what the gateway's loader accepts; and never overwrites a catalog
+  without `--replace`, which keeps the approval of unchanged entries.
+  `--interactive` confirms each server and each tool. `cmcp catalog check`
+  loads a catalog as the gateway does, then compares it with what its servers
+  advertise now, judging drift as the gateway does, and exits 1 on any
+  difference, for CI, including a server that now presents its backup pin
+  (`rotated`). `cmcp catalog pin` prints the pins of a certificate, certificate
+  request or public key. See `docs/tutorials/tool-catalog-authoring.md`.
+
 - **A sealed TRACE signing key on the TPM tier (#462), off by default.** With
   `attestation.seal_signing_key` and `provider: tpm`, the signing key survives
   restarts, sealed under `TPM2_PolicyNV` over a gate NV index (`0x01500433`)
@@ -131,6 +155,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `detail.upstream_is_error: true`. Only a JSON `true` counts, as the MCP schema
   types the field; HTTP and stdio upstreams are read alike.
 
+- **`rotation_mode: key-pinned` now pins the key.** The gateway always pinned
+  the whole certificate, whatever `rotation_mode` said, so the default
+  `key-pinned` broke at every renewal although `docs/spec/tool-identity.md`
+  promised it would not. `key-pinned` now hashes the certificate's public key
+  (SubjectPublicKeyInfo, RFC 7469 `pin-sha256`) and `cert-pinned` the
+  certificate. A key-pinned entry that holds a certificate fingerprint is still
+  accepted, with a warning giving the key pin to use; replace it before the
+  server's next renewal.
+
+- **`policy_rule_matched` named no policy.** It held the Cedar engine's summary
+  (`Cedar (cedarpy): allowed`, or the deny's message), though
+  `docs/spec/attestation.md` defines it as the Cedar policy ID that matched. It
+  now names the policies that decided: each one's `@id` annotation, or the id
+  Cedar gives it by position (`policy0`, ...) when it has none, with `%` and `+`
+  in a name escaped as `%25` and `%2B` (so `a+b` is one policy, not two), sorted
+  and joined with `+`; `null` when no policy matched (a default deny), as the
+  audit schema describes. An `advisory_deny` that only egress policy would have
+  made names the egress policies, not the ingress permit; when both phases would
+  have denied, both. A deny on a Cedar evaluation error, which no policy decided, keeps
+  the error as before. Denies that come from no policy (a revoked signing key)
+  keep their reason.
+
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
   leaves a newly sealed key bound to rejected inputs. Port binding happens later
@@ -228,6 +274,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a refused or failed `tools/call` is now an MCP tool execution
+  error, not an HTTP 403. MCP clients raise any non-2xx status on the MCP
+  endpoint as a broken connection, so agents saw a transport failure where the
+  gateway had refused a call, and the stdio bridge reduced it to "cMCP gateway
+  returned HTTP 403". A policy deny, a kill-switch refusal, a response refused
+  after inspection, an upstream failure (was 502) and a gateway that cannot
+  serve calls (was 503) now return HTTP 200 with `result.isError: true`, a
+  short text such as `Refused by policy`, and `error_code`, `call_id`,
+  `audit_entry_hash`, `advice` and `receipt` under `result._cmcp`, where a
+  successful call carries its metadata. An unknown tool (`TOOL_NOT_IN_CATALOG`,
+  code `-32602`), invalid params and an internal fault (`TEE_FAULT`, code
+  `-32603`) stay JSON-RPC errors, sent with HTTP 200. Clients that read
+  `error.data` from a deny read `result._cmcp` instead. See
+  `docs/spec/error-codes.md`. `KILL_SWITCH_TRIPPED` is now in the registry.
+- **Breaking:** a refusal the agent can act on now carries its own registered
+  code: `RESPONSE_SIZE_EXCEEDED` (was `POLICY_DENY`), `ATTESTATION_STALE`, and
+  `CATALOG_DRIFT_DETECTED` (was the unregistered `CATALOG_DRIFT`). An upstream
+  failure carries `UPSTREAM_UNAVAILABLE` or `UPSTREAM_TOOL_ERROR`, now
+  registered, and never any other text. A refusal from Cedar or from response
+  inspection stays `POLICY_DENY`, so a prompt-injected agent does not learn what
+  stopped it. An unknown tool is recognised by the proxy's exact reason, so a
+  policy reason that mentions a catalog is no longer reported as an unknown tool.
+  The registry now says which codes are sent, which are recorded in the audit
+  chain only, and which are reserved.
+- The MCP endpoint answers `ping`, and an unknown method is a JSON-RPC error
+  (`-32601`) with HTTP 200 instead of HTTP 404. MCP clients raise a non-2xx
+  status as a transport error: the TypeScript SDK failed `ping` and reported an
+  unsupported method as a `StreamableHTTPError` rather than "Method not found".
 - **Breaking:** an Agent Manifest binding now requires issuer key
   authorization (Agent Manifest spec §5.3.3). The trust anchor at
   `agent_manifest.trust_anchor_path` carries an `issuers` list of SPIFFE URIs
