@@ -186,6 +186,8 @@ def call_tool(tool_name: str, arguments: dict, workflow_id: str | None = None) -
 
     result = data["result"]
     cmcp_meta = result.get("_cmcp", {})
+    if result.get("isError"):  # refused by policy, or the tool's server failed
+        raise RuntimeError(f"{cmcp_meta.get('error_code')}: {result['content'][0]['text']}")
     print(f"call_id={cmcp_meta.get('call_id')} latency={cmcp_meta.get('latency_us')}µs")
 
     return result
@@ -241,6 +243,8 @@ class CMCPTool(BaseTool):
         if "error" in data:
             error_code = data["error"].get("data", {}).get("error_code", "UNKNOWN")
             raise RuntimeError(f"Tool denied: {error_code}")
+        if data["result"].get("isError"):
+            raise RuntimeError(f"Tool denied: {data['result']['_cmcp'].get('error_code')}")
 
         content = data["result"]["content"]
         return content[0]["text"] if content else ""
@@ -287,6 +291,8 @@ def make_cmcp_fn(tool_name: str, gateway_url: str, bearer_token: str):
         data = resp.json()
         if "error" in data:
             raise RuntimeError(data["error"]["message"])
+        if data["result"].get("isError"):
+            raise RuntimeError(data["result"]["content"][0]["text"])
         content = data["result"]["content"]
         return content[0]["text"] if content else ""
 
@@ -305,15 +311,16 @@ crm_tool = FunctionTool.from_defaults(
 
 ## Handle denied calls
 
-When your rules refuse a call, the gateway returns HTTP 403:
+When your rules refuse a call, the gateway returns HTTP 200 with a tool error, as MCP does for a refused call, so an MCP client passes the refusal to the model instead of treating it as a broken connection:
 
 ```json
 {
   "jsonrpc": "2.0",
-  "error": {
-    "code": -32000,
-    "message": "Request denied by policy",
-    "data": {
+  "id": 1,
+  "result": {
+    "content": [{"type": "text", "text": "Refused by policy"}],
+    "isError": true,
+    "_cmcp": {
       "error_code": "POLICY_DENY",
       "call_id": "a3f8c1d2-...",
       "advice": {"escalate_to": "compliance-team@example.com"}
@@ -322,7 +329,7 @@ When your rules refuse a call, the gateway returns HTTP 403:
 }
 ```
 
-`error_code` is either `POLICY_DENY` (a `forbid` rule matched) or `TOOL_NOT_IN_CATALOG` (the tool is not in the approved catalog). The `advice` field, when present, holds notes from the rule. They come from your own policy files, whose fingerprint is fixed when the gateway starts, and never from the caller, so they are safe to log and act on.
+A tool that is not in the approved catalog is a JSON-RPC error instead (`"error": {"code": -32602, "message": "Unknown tool", "data": {"error_code": "TOOL_NOT_IN_CATALOG"}}`), still with HTTP 200. The `advice` field, when present, holds notes from the rule. They come from your own policy files, whose fingerprint is fixed when the gateway starts, and never from the caller, so they are safe to log and act on.
 
 ---
 

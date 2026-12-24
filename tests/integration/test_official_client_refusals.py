@@ -1,0 +1,135 @@
+"""What the official MCP client sees when the gateway refuses a call.
+
+A refusal must reach the client as a tool execution error (``isError``), which
+the client hands to the model, and an unknown tool as an MCP protocol error. It
+must never look like a broken transport: before this, a policy deny was an HTTP
+403, which MCP clients raise as a connection failure and the stdio bridge
+flattened to "cMCP gateway returned HTTP 403".
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from typing import Any
+
+import anyio
+import pytest
+import uvicorn
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+from mcp.shared import exceptions as mcp_exceptions
+from tests.unit.test_mcp_proxy import _make_evaluator, _make_proxy
+
+from cmcp_runtime.mcp.server import MCPServer
+
+# MCPError in the 2.x SDK, McpError in 1.x; cMCP supports both.
+MCPError: Any = getattr(mcp_exceptions, "MCPError", None) or mcp_exceptions.McpError
+TOKEN = "refusal-test-token"
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.fixture
+def gateway() -> Iterator[str]:
+    """A real gateway whose policy denies every call to the one catalogued tool."""
+    proxy, _, _ = _make_proxy(evaluator=_make_evaluator(allow=False))
+    proxy._catalog.entries["test.tool"].approved_definition.input_schema = {"type": "object"}
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(
+        MCPServer(proxy=proxy, bearer_token=TOKEN).app, host="127.0.0.1", port=port,
+        log_level="error",
+    ))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started
+    yield f"http://127.0.0.1:{port}/mcp"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
+async def _over_http(url: str, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    client = create_mcp_http_client(headers={"Authorization": f"Bearer {TOKEN}"})
+    out: list[Any] = []
+    async with (
+        client,
+        streamable_http_client(url, http_client=client) as streams,
+        ClientSession(streams[0], streams[1]) as session,
+    ):
+        await session.initialize()
+        for name, arguments in calls:
+            try:
+                out.append(await session.call_tool(name, arguments))
+            except MCPError as exc:
+                out.append(exc)
+    return out
+
+
+@pytest.mark.asyncio
+async def test_a_denied_call_reaches_the_model_as_a_tool_error(gateway: str) -> None:
+    [result] = await _over_http(gateway, [("test.tool", {})])
+    dumped = result.model_dump(by_alias=True)
+    assert dumped["isError"] is True
+    assert [c["text"] for c in dumped["content"]] == ["Refused by policy"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_tool_is_a_protocol_error_not_a_transport_failure(gateway: str) -> None:
+    [error, after] = await _over_http(gateway, [("no.such.tool", {}), ("test.tool", {})])
+    assert isinstance(error, MCPError)
+    assert error.error.code == -32602
+    # The session survived: a transport failure would have ended it.
+    assert after.model_dump(by_alias=True)["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_stdio_bridge_passes_a_refusal_through(gateway: str) -> None:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-c", "from cmcp_runtime.cli import main; main()", "client-bridge",
+              "--gateway-url", gateway],
+        cwd=os.getcwd(),
+        env={**os.environ, "CMCP_BEARER_TOKEN": TOKEN},
+    )
+    async with (
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        await session.initialize()
+        with anyio.fail_after(30):
+            result = await session.call_tool("test.tool", {})
+    dumped = result.model_dump(by_alias=True)
+    assert dumped["isError"] is True
+    assert [c["text"] for c in dumped["content"]] == ["Refused by policy"]
+
+
+@pytest.mark.asyncio
+async def test_ping_and_an_unsupported_method_leave_the_session_usable(gateway: str) -> None:
+    """A ping is answered, and a method the gateway does not serve is a JSON-RPC
+    error (-32601) with HTTP 200. Before, a ping went unanswered and the method
+    got HTTP 404, which the TypeScript SDK raises as a transport error."""
+    client = create_mcp_http_client(headers={"Authorization": f"Bearer {TOKEN}"})
+    async with (
+        client,
+        streamable_http_client(gateway, http_client=client) as streams,
+        ClientSession(streams[0], streams[1]) as session,
+    ):
+        await session.initialize()
+        await session.send_ping()
+        with pytest.raises(MCPError) as caught:
+            await session.list_resources()
+        assert caught.value.error.code == -32601
+        result = await session.call_tool("test.tool", {})
+    assert result.model_dump(by_alias=True)["isError"] is True  # same session, still working

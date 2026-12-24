@@ -173,8 +173,8 @@ async def test_tripping_close_returns_the_claim_and_later_calls_are_refused(tmp_
         resp = await asyncio.wait_for(
             client.post("/mcp", json=_tool_call_body(), headers=_bearer()), 5
         )
-        assert resp.status_code == 403
-        assert resp.json()["error"]["data"]["error_code"] == "KILL_SWITCH_TRIPPED"
+        assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+        assert resp.json()["result"]["_cmcp"]["error_code"] == "KILL_SWITCH_TRIPPED"
 
         ready = await client.get("/readyz")
         assert ready.status_code == 503
@@ -294,7 +294,7 @@ async def test_gateway_starts_halted_when_its_identity_is_already_blocked(tmp_pa
 
     async with _client(server) as client:
         refused = await client.post("/mcp", json=_tool_call_body(), headers=_bearer())
-        assert refused.status_code == 403
+        assert refused.status_code == 200 and refused.json()["result"]["isError"] is True
 
         startup_sid = server._session.session_id
         resp = await client.post("/kill-switch/unblock", json=_unblock_body(), headers=_operator())
