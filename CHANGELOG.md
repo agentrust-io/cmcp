@@ -123,6 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Invalid Request` before dispatch (MCP excludes null; before, `"id": null` ran
   the request). A huge integer id is accepted and never converted to a float.
 
+- **A tool that reported failure passed as a success.** When an upstream tool
+  ran and returned `isError: true` (MCP's tool execution error), the gateway
+  kept only its text: the caller got an ordinary result, and the audit entry
+  read as a success. The result now carries `isError: true` to the caller, with
+  the tool's content unchanged, and the call's audit entry records
+  `detail.upstream_is_error: true`. Only a JSON `true` counts, as the MCP schema
+  types the field; HTTP and stdio upstreams are read alike.
+
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
   leaves a newly sealed key bound to rejected inputs. Port binding happens later
