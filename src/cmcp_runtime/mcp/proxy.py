@@ -59,7 +59,7 @@ from cmcp_runtime.mcp.streamable_http import (
     upstream_is_error,
 )
 from cmcp_runtime.policy.decisions import audit_value
-from cmcp_runtime.policy.evaluator import PolicyEvaluator
+from cmcp_runtime.policy.evaluator import PolicyEvaluator, joined_rules
 from cmcp_runtime.provenance import ProvenanceResult, check_server_provenance
 from cmcp_runtime.runtime_gateway import GovernancePolicy, MCPGateway, MCPResponseScanner
 from cmcp_runtime.session.call_log import CallLog, CallRecord, SessionCallLog
@@ -103,6 +103,13 @@ class CallResult:
     # The upstream ran the tool and reported that it failed (MCP ``isError``).
     # Its content is still the response; the caller must see the flag.
     upstream_is_error: bool = False
+
+
+def _rule_of(exc: PolicyDeny) -> str | None:
+    """What policy_rule_matched records for a deny: the policies that decided,
+    for a Cedar decision (None if none matched); otherwise the deny's reason,
+    for denies that come from no policy (a revoked signing key, say)."""
+    return exc.rule if exc.from_cedar else str(exc)
 
 
 class _EffectBoundaryState(StrEnum):
@@ -1887,7 +1894,7 @@ class CMCPProxy:
                 self._append_call_terminal(
                     _finalization, "tool_call", call_id=call_id, tool_name=tool_name,
                     server_identity=entry.server.url, policy_decision="deny",
-                    policy_rule_matched=str(exc), request_payload_hash=request_payload_hash,
+                    policy_rule_matched=_rule_of(exc), request_payload_hash=request_payload_hash,
                     session_sensitivity_before=sensitivity_before,
                     session_sensitivity_after=self._session.max_sensitivity,
                     workflow_id=workflow_id,
@@ -2001,7 +2008,7 @@ class CMCPProxy:
                 tool_name=tool_name,
                 server_identity=entry.server.url,
                 policy_decision=denied_as,
-                policy_rule_matched=str(exc),
+                policy_rule_matched=_rule_of(exc),
                 request_payload_hash=request_payload_hash,
                 session_sensitivity_before=sensitivity_before,
                 session_sensitivity_after=self._session.max_sensitivity,
@@ -2354,6 +2361,7 @@ class CMCPProxy:
             )
             egress_would_deny = egress_decision.would_have_denied
             egress_advice = egress_decision.advice
+            egress_rule = egress_decision.rule_matched
         except PolicyDeny as exc:
             egress_deny_reason = str(exc)
             self._append_call_terminal(
@@ -2363,7 +2371,7 @@ class CMCPProxy:
                 tool_name=tool_name,
                 server_identity=entry.server.url,
                 policy_decision="deny",
-                policy_rule_matched=egress_deny_reason,
+                policy_rule_matched=_rule_of(exc),
                 request_payload_hash=request_payload_hash,
                 session_sensitivity_before=sensitivity_before,
                 session_sensitivity_after=self._session.max_sensitivity,
@@ -2380,6 +2388,11 @@ class CMCPProxy:
                 advice=exc.advice or None,
             )
 
+        # The policies behind the decision this row records (advisory_deny or
+        # allow): an egress deny the mode let through is the egress policies',
+        # not the ingress permit's; when both phases would deny, both.
+        if egress_would_deny:
+            policy_rule = joined_rules(policy_rule if would_have_denied else None, egress_rule)
         # Merge egress advisory flag into the overall would_have_denied
         would_have_denied = would_have_denied or egress_would_deny
         advisory_advice = {**ingress_advice, **egress_advice}

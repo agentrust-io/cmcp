@@ -150,7 +150,7 @@ Each MCP tool call interception produces one audit entry. The canonical format i
   "tool_name": "<string, e.g. 'github_search_repos'>",
   "server_identity": "<string, SPIFFE ID or TLS fingerprint, e.g. 'spiffe://acme.example/mcp/github'>",
   "policy_decision": "<'allow' | 'deny' | 'redact'>",
-  "policy_rule_matched": "<string, Cedar policy ID that matched, e.g. 'policy_id::allow_github_read'>",
+  "policy_rule_matched": "<string, the Cedar policies that decided: each @id (or Cedar's positional id), '%' and '+' escaped as %25 and %2B, sorted, joined with '+'; null when none matched>",
   "payload_hash_sha256": "<lowercase hex, SHA-256 of canonical JSON of the tool call input>",
   "response_hash_sha256": "<lowercase hex, SHA-256 of canonical JSON of the tool response, or 'N/A' if denied before response>",
   "tool_drift_detected": false,

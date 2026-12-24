@@ -37,6 +37,20 @@ EGRESS_CONTEXT_DEFAULTS: dict[str, Any] = {
 }
 
 
+def rule_name(policy: str) -> str:
+    """A policy's name as policy_rule_matched writes it: ``%`` and ``+`` escaped
+    (``%25``, ``%2B``), so ``+`` only ever separates names and an ``@id`` of
+    ``a+b`` is not the two policies ``a`` and ``b``."""
+    return policy.replace("%", "%25").replace("+", "%2B")
+
+
+def joined_rules(*rules: str | None) -> str | None:
+    """policy_rule_matched values (each names, escaped, joined with ``+``) as
+    one: every name in them, once, sorted. None when there is none."""
+    names = sorted({name for rule in rules if rule for name in rule.split("+")})
+    return "+".join(names) or None
+
+
 @dataclass
 class PolicyDecision:
     """Result of a Cedar policy evaluation."""
@@ -189,6 +203,15 @@ class PolicyEvaluator:
             logger.debug("Advice extraction failed", exc_info=True)
             return {}
 
+    def _rule_for(self, policy_ids: tuple[str, ...]) -> str | None:
+        """The policies that decided, as policy_rule_matched records them
+        (docs/spec/attestation.md): each policy's ``@id`` annotation, or the id
+        Cedar gave it by position (``policy0``, ...) when it has none, escaped
+        (rule_name), sorted (Cedar reports them in no set order) and joined with
+        ``+``. None when no policy matched (a default deny)."""
+        return joined_rules(*(
+            rule_name(self._annotations.get(pid, {}).get("id") or pid) for pid in policy_ids))
+
     def evaluate(self, context: dict[str, Any]) -> PolicyDecision:
         """
         Evaluate a tool call against the Cedar policy bundle.
@@ -220,7 +243,14 @@ class PolicyEvaluator:
         result = self._backend.evaluate(context)
         allowed_by_cedar = result.allowed
         evaluation_ms = result.evaluation_ms or 0.0
-        rule = result.reason or None
+        # The policies that decided, not the engine's summary. A fail-closed
+        # deny on an evaluation error was decided by no policy: there the error
+        # itself is the record of why.
+        rule = (
+            result.reason
+            if getattr(result, "error", None)
+            else self._rule_for(tuple(getattr(result, "policy_ids", ())))
+        )
 
         # Apply enforcement mode
         if allowed_by_cedar:
@@ -239,13 +269,14 @@ class PolicyEvaluator:
         if self._mode == EnforcementMode.ENFORCING:
             message = f"Policy denied tool call: {context.get('tool_name', '?')}"
             if getattr(result, "error", None):
-                # The proxy records str(exc) in the audit row; without the
-                # error there, a fail-closed deny reads like a matched forbid.
-                message = f"{message} ({rule})"
+                # Without the error, a fail-closed deny reads like a matched forbid.
+                message = f"{message} ({result.reason})"
             raise PolicyDeny(
                 message,
                 detail=f"rule={rule} eval_ms={evaluation_ms:.2f}",
                 advice=advice,
+                rule=rule,
+                from_cedar=True,
             )
 
         # Policy decided a non-allow outcome. Record which one even though
