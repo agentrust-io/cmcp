@@ -1,12 +1,17 @@
 """
 TLS certificate fingerprint pinning for upstream MCP forwarding - implements #281.
 
-The attested catalog binds each tool to a server URL *and* a TLS certificate
-fingerprint (``server.tls_fingerprint``, ``"SHA256:" + base64(sha256(peer
-certificate DER))``, matching ``^SHA256:[A-Za-z0-9+/=]{43,44}$`` from
-schemas/catalog-entry.schema.json). Without enforcement, the catalog only pins
-the URL: a DNS or BGP level swap of the upstream MCP server goes undetected as
-long as the attacker presents any publicly-trusted certificate.
+The attested catalog binds each tool to a server URL *and* a TLS pin
+(``server.tls_fingerprint``, ``"SHA256:" + base64(sha256(...))``, matching
+``^SHA256:[A-Za-z0-9+/=]{43,44}$`` from schemas/catalog-entry.schema.json).
+``server.rotation_mode`` says what is hashed: ``key-pinned`` hashes the
+certificate's public key (SubjectPublicKeyInfo, as RFC 7469's pin-sha256), so a
+renewal with the same key keeps the pin; ``cert-pinned`` hashes the whole
+certificate, so any renewal changes it. ``server.next_tls_fingerprints`` lists
+backup pins, accepted as well, so a planned key rotation needs no catalog change
+at the moment it happens. Without enforcement, the catalog only pins the URL: a
+DNS or BGP level swap of the upstream MCP server goes undetected as long as the
+attacker presents any publicly-trusted certificate.
 
 Enforcement point (fail closed, pre-request):
     ``PinnedTransport`` wraps the httpcore network backend so that the peer
@@ -33,12 +38,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import re
 import ssl
 import typing
 
 import httpcore
 import httpx
+
+logger = logging.getLogger(__name__)
 
 # "No pin recorded" placeholder used by the example catalogs and docs. A real
 # SHA-256 fingerprint of all-zero bits would be "SHA256:" followed by 43
@@ -71,9 +79,73 @@ def fingerprint_from_der(der: bytes) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
 
 
+def key_fingerprint_from_der(der: bytes) -> str:
+    """Catalog-format fingerprint of the public key in a DER certificate: SHA-256
+    of its SubjectPublicKeyInfo, as RFC 7469's pin-sha256. It stays the same when
+    the certificate is renewed with the same key."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    spki = x509.load_der_x509_certificate(der).public_key().public_bytes(
+        Encoding.DER, PublicFormat.SubjectPublicKeyInfo
+    )
+    return "SHA256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+
+
+#: Pin a certificate's public key (it survives renewal with the same key), or
+#: the certificate itself (any renewal is an identity change).
+ROTATION_MODES = ("key-pinned", "cert-pinned")
+
+#: key-pinned entries whose pin turned out to be a certificate hash, warned once.
+_legacy_warned: set[str] = set()
+
+
+def pin_of(der: bytes, rotation_mode: str) -> str:
+    """The fingerprint *rotation_mode* pins for a DER certificate."""
+    if rotation_mode == "key-pinned":
+        return key_fingerprint_from_der(der)
+    if rotation_mode == "cert-pinned":
+        return fingerprint_from_der(der)
+    raise ValueError(f"rotation_mode must be one of {ROTATION_MODES}")
+
+
+def matched_pin(
+    der: bytes, pins: typing.Sequence[str], rotation_mode: str
+) -> str | None:
+    """Which of *pins* the certificate satisfies under *rotation_mode*, or None.
+
+    A key-pinned entry written before key pinning was enforced holds the
+    certificate's hash. Until the catalog is regenerated it still matches, with
+    a warning: the pin then breaks at the next renewal, as it always did.
+    """
+    actual = pin_of(der, rotation_mode)
+    for pin in pins:
+        if fingerprints_equal(actual, pin):
+            return pin
+    if rotation_mode == "key-pinned":
+        legacy = fingerprint_from_der(der)
+        for pin in pins:
+            if fingerprints_equal(legacy, pin):
+                if pin not in _legacy_warned:
+                    _legacy_warned.add(pin)
+                    logger.warning(
+                        "TLS pin %s is key-pinned but holds a certificate hash; it will "
+                        "break at the next renewal. Regenerate the catalog to pin the key "
+                        "(%s).", pin, actual,
+                    )
+                return pin
+    return None
+
+
+def pin_key(pin: str) -> str:
+    """*pin* as pins are compared: without its optional base64 '=' padding, so
+    a padded and an unpadded spelling of one digest are the same pin."""
+    return pin.rstrip("=")
+
+
 def fingerprints_equal(a: str, b: str) -> bool:
     """Constant-time fingerprint compare, tolerant of optional base64 '=' padding."""
-    return hmac.compare_digest(a.rstrip("="), b.rstrip("="))
+    return hmac.compare_digest(pin_key(a), pin_key(b))
 
 
 def default_ssl_context() -> ssl.SSLContext:
@@ -89,9 +161,12 @@ def default_ssl_context() -> ssl.SSLContext:
 class _PinnedStream(httpcore.AsyncNetworkStream):
     """Delegating stream that verifies the peer certificate in ``start_tls()``."""
 
-    def __init__(self, inner: httpcore.AsyncNetworkStream, expected_fingerprint: str) -> None:
+    def __init__(
+        self, inner: httpcore.AsyncNetworkStream, pins: tuple[str, ...], rotation_mode: str
+    ) -> None:
         self._inner = inner
-        self._expected = expected_fingerprint
+        self._pins = pins
+        self._rotation_mode = rotation_mode
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         return await self._inner.read(max_bytes, timeout=timeout)
@@ -125,22 +200,25 @@ class _PinnedStream(httpcore.AsyncNetworkStream):
         der: bytes | None = (
             ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
         )
+        expected = " or ".join(self._pins)
         if not der:
             await tls_stream.aclose()
-            raise TLSPinMismatchError(expected=self._expected, actual="<no peer certificate>")
-        actual = fingerprint_from_der(der)
-        if not fingerprints_equal(actual, self._expected):
+            raise TLSPinMismatchError(expected=expected, actual="<no peer certificate>")
+        if matched_pin(der, self._pins, self._rotation_mode) is None:
             await tls_stream.aclose()
-            raise TLSPinMismatchError(expected=self._expected, actual=actual)
+            raise TLSPinMismatchError(expected=expected, actual=pin_of(der, self._rotation_mode))
         return tls_stream
 
 
 class _PinnedBackend(httpcore.AsyncNetworkBackend):
     """Network backend that wraps every new connection in a ``_PinnedStream``."""
 
-    def __init__(self, inner: httpcore.AsyncNetworkBackend, expected_fingerprint: str) -> None:
+    def __init__(
+        self, inner: httpcore.AsyncNetworkBackend, pins: tuple[str, ...], rotation_mode: str
+    ) -> None:
         self._inner = inner
-        self._expected = expected_fingerprint
+        self._pins = pins
+        self._rotation_mode = rotation_mode
 
     async def connect_tcp(
         self,
@@ -157,7 +235,7 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
             local_address=local_address,
             socket_options=socket_options,
         )
-        return _PinnedStream(stream, self._expected)
+        return _PinnedStream(stream, self._pins, self._rotation_mode)
 
     async def connect_unix_socket(
         self,
@@ -168,18 +246,19 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
         stream = await self._inner.connect_unix_socket(
             path, timeout=timeout, socket_options=socket_options
         )
-        return _PinnedStream(stream, self._expected)
+        return _PinnedStream(stream, self._pins, self._rotation_mode)
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
 
 
 class PinnedTransport(httpx.AsyncHTTPTransport):
-    """httpx transport that enforces a TLS certificate fingerprint pin.
+    """httpx transport that enforces a TLS pin.
 
     Verification happens at handshake time inside the network backend (see
     ``_PinnedStream.start_tls``), so enforcement is pre-request: a peer whose
-    certificate does not hash to ``expected_fingerprint`` never receives the
+    key (``key-pinned``) or certificate (``cert-pinned``) matches neither
+    ``expected_fingerprint`` nor one of ``next_fingerprints`` never receives the
     request. Connection reuse is safe because the pin is checked on every new
     TLS handshake and a pooled connection keeps the certificate it was
     verified with.
@@ -193,8 +272,15 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
         self,
         expected_fingerprint: str,
         *,
+        rotation_mode: str = "cert-pinned",
+        next_fingerprints: typing.Sequence[str] = (),
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        if rotation_mode not in ROTATION_MODES:
+            raise ValueError(f"rotation_mode must be one of {ROTATION_MODES}")
+        pins = (expected_fingerprint, *next_fingerprints)
+        if not all(FINGERPRINT_PATTERN.match(pin) for pin in pins):
+            raise ValueError("every TLS pin must be SHA256:<base64>")
         ctx = ssl_context if ssl_context is not None else default_ssl_context()
         super().__init__(verify=ctx)
         # httpx.AsyncHTTPTransport exposes no public hook for a custom httpcore
@@ -203,5 +289,5 @@ class PinnedTransport(httpx.AsyncHTTPTransport):
         # handle_async_request() drives; stable across httpx 0.27/0.28.
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=ctx,
-            network_backend=_PinnedBackend(httpcore.AnyIOBackend(), expected_fingerprint),
+            network_backend=_PinnedBackend(httpcore.AnyIOBackend(), pins, rotation_mode),
         )

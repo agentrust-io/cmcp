@@ -33,9 +33,25 @@ Replace it with the real SHA-256 fingerprint of your tool server's certificate b
 
 ---
 
-## Get the server certificate fingerprint
+## Get the server's pin
 
-Use `openssl s_client` to fetch the certificate and print its fingerprint:
+What you pin depends on `rotation_mode`. With `key-pinned` (the default) you pin the server's public key, so a certificate renewed with the same key keeps working. With `cert-pinned` you pin the certificate itself, so any renewal blocks calls until the catalog is updated.
+
+For `key-pinned`, hash the certificate's public key (its SubjectPublicKeyInfo, the `pin-sha256` of RFC 7469):
+
+```bash
+openssl s_client -connect your-tool-server.example.com:443 \
+  -servername your-tool-server.example.com \
+  </dev/null 2>/dev/null \
+  | openssl x509 -pubkey -noout \
+  | openssl pkey -pubin -outform der \
+  | openssl dgst -sha256 -binary \
+  | base64
+```
+
+The result is a 44-character base64 string. Prefix it with `SHA256:` in `catalog.json`.
+
+For `cert-pinned`, use the certificate's fingerprint. `openssl s_client` fetches the certificate and prints it:
 
 ```bash
 openssl s_client -connect your-tool-server.example.com:443 \
@@ -63,7 +79,9 @@ openssl s_client -connect your-tool-server.example.com:443 \
   | base64
 ```
 
-The result is a 44-character base64 string. Prefix it with `SHA256:` in `catalog.json`.
+Again, prefix the 44-character result with `SHA256:`.
+
+A catalog written before key pinning was enforced may hold a certificate fingerprint under `key-pinned`. cMCP still accepts it, and logs a warning that it will break at the next renewal: replace it with the key pin.
 
 ---
 
@@ -85,7 +103,27 @@ Update the `server` block for the tool entry:
 }
 ```
 
-cMCP checks this fingerprint every time it connects to the tool server. If the certificate has changed for any reason, including a routine renewal, the connection is refused and the call is blocked before your policy rules even run.
+cMCP checks this pin every time it connects to the tool server. If the server presents another key (or, with `cert-pinned`, another certificate), the connection is refused and the call is blocked before your policy rules even run.
+
+---
+
+## Rotate a server's key without downtime
+
+A key pin survives a certificate renewal only if the renewal keeps the key. Some tools make a new key every time (certbot does, unless run with `--reuse-key`). When the key itself changes, plan the rotation with a backup pin:
+
+1. Create the server's next key, and compute its pin as above (from a certificate or CSR made with it).
+2. Add it to the catalog entry and roll the catalog out:
+
+   ```json
+   "tls_fingerprint": "SHA256:<current key>",
+   "next_tls_fingerprints": ["SHA256:<next key>"],
+   ```
+
+   cMCP accepts either key, so nothing breaks when the server switches.
+3. Switch the server to the next key.
+4. Make the next pin the current one, remove the old pin, and roll the catalog out again.
+
+Up to four backup pins are allowed, each a different key: cMCP refuses a catalog whose backup repeats the current pin or another backup, ignoring base64 `=` padding as it does when matching, and backups need the current pin itself set (not the placeholder). A backup pin is as trusted as the current one, so keep its private key as carefully.
 
 After updating `catalog.json`, recompute the catalog hash (the fingerprint of the whole catalog) and set `CMCP_CATALOG_HASH`.
 
@@ -144,7 +182,7 @@ Pinning shows that cMCP connected to the exact server whose certificate you appr
 
 What pinning does not prove: that the server really sent a particular response, in a way the server could not later deny. The server is checked when the connection opens. Each response is fingerprinted and logged (`response_payload_hash`), but a fingerprint alone does not show the server signed that response. For that, the tool server would have to sign its own responses, which cMCP's current catalog format does not cover.
 
-If the tool server changes its certificate, you must update `catalog.json`, recompute the catalog hash and restart cMCP. With `rotation_mode: "key-pinned"`, cMCP refuses to connect to the server after the change until the catalog is updated.
+If the tool server changes its key, or with `cert-pinned` its certificate, you must update `catalog.json`, recompute the catalog hash and restart cMCP; until then cMCP refuses to connect to it. A backup pin (above) avoids that for a planned key rotation.
 
 ---
 
