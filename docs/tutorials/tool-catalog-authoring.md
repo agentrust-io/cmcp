@@ -12,12 +12,64 @@ The JSON Schema that describes a valid catalog entry ships inside the Python pac
 - How `definition_hash` and `catalog_hash` are computed (so you can verify them independently)
 - `schema_validation_mode` and what "redact" vs "strict" means
 - A complete example with two tools from different risk tiers
+- How to generate a catalog from your servers, and check it later
 
 ## Prerequisites
 
 ```bash
 pip install cmcp-runtime
 ```
+
+---
+
+## Generate a catalog from your servers
+
+You can write `catalog.json` by hand, as the rest of this page explains, or have cMCP build it from what your MCP servers advertise. You still make the decisions only you can make: list your servers and how sensitive each one is in a servers file.
+
+```yaml
+# servers.yaml
+servers:
+  - name: Weather
+    url: https://weather.example.com/mcp
+    compliance_domain: internal
+    sensitivity_level: public
+    requires_baa: false
+    exclude: [weather.debug]            # tools to leave out
+    tools:                              # per-tool overrides
+      weather.history: {sensitivity_level: confidential}
+  - name: Files                         # a stdio server the gateway starts
+    command: npx
+    args: [-y, "@modelcontextprotocol/server-filesystem", /data]
+    compliance_domain: internal
+    sensitivity_level: confidential
+    requires_baa: false
+```
+
+Every server needs `compliance_domain`, `sensitivity_level` and `requires_baa`: a guessed value in the catalog is easy to miss in review, so a missing one is an error. Then:
+
+```bash
+cmcp catalog generate --servers servers.yaml --approved-by "alice@example.com" --out catalog.json
+```
+
+cMCP asks each server for its tools the same way the gateway does, prints every tool it adds, and writes a catalog that its own loader has already accepted. It prints the catalog hash to pin with `CMCP_CATALOG_HASH`.
+
+**What generating trusts.** The catalog approves what each server advertises at that moment, and pins how the server was identified at that moment: the TLS key an HTTPS server presented, or the digest of the file a stdio server ran (set `measure_target` to the script for an interpreted server, so the pin covers the script rather than the interpreter). To verify instead of trusting the first answer, put the expected value in the servers file as `tls_fingerprint` or `binary_digest`; generation then fails if the server presents anything else. A plain-HTTP server cannot be pinned and gets the "no pin" placeholder, for development only. Read the summary before deploying the catalog.
+
+An HTTPS server's public key is pinned (`rotation_mode: key-pinned`, the default), so a certificate renewed with the same key keeps working. Set `rotation_mode: cert-pinned` on a server to pin its certificate instead, so that any renewal is an identity change. For a planned key rotation, list the next key's pin under `next_tls_fingerprints`; `cmcp catalog pin next.csr` prints it from a certificate request, public key or certificate. `cmcp catalog check` reports `rotated` once the server uses the next key, so you can promote that pin and drop the old one, and `legacy-pin` for a key-pinned entry that still holds a certificate hash from before key pinning was enforced.
+
+**Approving one by one.** Add `--interactive` to confirm each server (its pin is what first use trusts) and then each tool: `y` adds it, `n` leaves it out, `a` adds the rest of that server's tools, `q` stops without writing anything. It needs a terminal; leave it out in scripts and CI.
+
+**Updating.** Run the same command with `--replace`. Tools whose definition did not change keep their `added_at` and `approved_by`, so the diff shows only what changed. Without `--replace`, an existing catalog is never overwritten.
+
+**Checking.** In CI, or before starting the gateway:
+
+```bash
+cmcp catalog check --catalog catalog.json --servers servers.yaml
+```
+
+It first loads the catalog as the gateway does (a catalog the gateway would refuse, such as one whose `definition_hash` no longer matches its definition, is reported before any server is asked; pass `--config` for your deployment's added sensitivity levels and compliance domains). It then asks each server again, with the catalog's pins enforced, and exits 1 if a tool changed (judged as the gateway judges drift: the approved definition against what the server advertises), was withdrawn or is new, or if a server is not the one pinned or cannot be reached. Pass `--servers` so tools you excluded on purpose are not reported as new.
+
+Tool names must be lower case (see `tool_name` below); a server's upper-case tool is left out and reported.
 
 ---
 

@@ -19,6 +19,7 @@ from cmcp_runtime.errors import (
     ToolNotInCatalog,
 )
 from cmcp_runtime.mcp.stdio import StdioSpawn
+from cmcp_runtime.mcp.tls_pinning import PLACEHOLDER_FINGERPRINT, pin_key
 from cmcp_runtime.policy.action_name import cedar_action_name
 from cmcp_runtime.session.state import COMPLIANCE_DOMAINS, SENSITIVITY_ORDER
 
@@ -44,6 +45,8 @@ class ServerIdentity:
     transport: str  # "streamable-http", legacy "http-sse", or "stdio"
     rotation_mode: str  # "key-pinned" (default) or "cert-pinned"
     spawn: StdioSpawn | None = None
+    #: Backup pins, accepted as well as tls_fingerprint (a planned key rotation).
+    next_tls_fingerprints: tuple[str, ...] = ()
     provenance_record_path: str | None = None
     publisher_jwk: dict[str, Any] | None = None
     """How to start a stdio server. Present only when transport is "stdio".
@@ -276,6 +279,23 @@ def load_catalog(
     except (json.JSONDecodeError, ValueError) as exc:
         raise ConfigError(f"Catalog JSON parse error: {exc}") from exc
 
+    return catalog_from_entries(
+        raw_list,
+        expected_hash,
+        extra_sensitivity_levels=extra_sensitivity_levels,
+        extra_compliance_domains=extra_compliance_domains,
+    )
+
+
+def catalog_from_entries(
+    raw_list: Any,
+    expected_hash: str | None = None,
+    *,
+    extra_sensitivity_levels: frozenset[str] = frozenset(),
+    extra_compliance_domains: frozenset[str] = frozenset(),
+) -> ToolCatalog:
+    """Validate catalog entries already read as JSON, with every check
+    load_catalog makes (the gateway's): the catalog it would serve, or ConfigError."""
     if not isinstance(raw_list, list):
         raise ConfigError("Catalog must be a JSON array of entries")
 
@@ -349,6 +369,24 @@ def load_catalog(
             raise ConfigError(
                 f"Catalog entry '{tool_name}': publisher_jwk must not contain private key material"
             )
+        # Pins are compared as the matcher compares them (pin_key): a backup that
+        # only differs in base64 padding is the same pin, not a rotation key.
+        primary = raw_server.get("tls_fingerprint")
+        backups = [pin_key(p) for p in raw_server.get("next_tls_fingerprints", ())]
+        if backups and (primary is None or pin_key(primary) == pin_key(PLACEHOLDER_FINGERPRINT)):
+            # Unpinned, the gateway would check the CA only and the backups never.
+            raise ConfigError(
+                f"Catalog entry '{tool_name}': next_tls_fingerprints needs a pinned "
+                "tls_fingerprint (not the placeholder)"
+            )
+        if primary is not None and pin_key(primary) in backups:
+            raise ConfigError(
+                f"Catalog entry '{tool_name}': next_tls_fingerprints repeats tls_fingerprint"
+            )
+        if len(set(backups)) != len(backups):
+            raise ConfigError(
+                f"Catalog entry '{tool_name}': next_tls_fingerprints lists one pin twice"
+            )
         server = ServerIdentity(
             display_name=raw_server["display_name"],
             # Empty rather than absent for a stdio server: it has no endpoint,
@@ -358,6 +396,7 @@ def load_catalog(
             spiffe_id=raw_server.get("spiffe_id"),
             transport=raw_server.get("transport", "http-sse"),
             rotation_mode=raw_server.get("rotation_mode", "key-pinned"),
+            next_tls_fingerprints=tuple(raw_server.get("next_tls_fingerprints", ())),
             spawn=spawn,
             provenance_record_path=(raw_server.get("provenance") or {}).get("record_path"),
             publisher_jwk=publisher_jwk,
