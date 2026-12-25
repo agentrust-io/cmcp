@@ -28,6 +28,7 @@ from cmcp_runtime.mcp.stdio import (
     measure_executable,
     resolve_executable,
 )
+from cmcp_runtime.mcp.streamable_http import PROTOCOL_VERSION, request_meta
 
 pytestmark = pytest.mark.anyio
 
@@ -163,6 +164,66 @@ async def test_round_trip(tmp_path) -> None:
     try:
         assert await server.call("c1", "search", {"q": "x"}) == "ok:search"
         assert await server.call("c2", "pay", {}) == "ok:pay"
+    finally:
+        await server.close()
+
+
+META_SERVER = """
+    import json, sys
+    for line in sys.stdin:
+        req = json.loads(line)
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": json.dumps(req["params"]["_meta"])}]},
+        }) + "\\n")
+        sys.stdout.flush()
+"""
+
+
+async def test_each_request_names_the_revision_in_meta(tmp_path) -> None:
+    """2026-07-28 has no initialize handshake: each request carries the revision,
+    the client and its capabilities in ``_meta``, as the HTTP transport sends."""
+    script = _script(tmp_path, META_SERVER)
+    server = StdioServer(_spawn_for(script, None), allow_unmeasured=True)
+    await server.start()
+    try:
+        meta = json.loads(await server.call("c1", "search", {"q": "x"}))
+        assert meta == request_meta()
+        assert meta["io.modelcontextprotocol/protocolVersion"] == PROTOCOL_VERSION
+    finally:
+        await server.close()
+
+
+SDK_SERVER = """
+    from mcp.server.mcpserver import MCPServer
+
+    app = MCPServer("echo")
+
+
+    @app.tool()
+    def echo(text: str) -> str:
+        return "echo: " + text
+
+
+    app.run()
+"""
+
+
+async def test_a_server_built_on_the_mcp_sdk_lists_and_runs_its_tools(tmp_path) -> None:
+    """With no initialize handshake first, the official SDK's stdio server refuses
+    a request that names no revision."""
+    pytest.importorskip("mcp.server.mcpserver")  # the SDK's 2.x server API
+    # The spawn resolves a virtualenv's python to the interpreter behind it, so
+    # the script brings this interpreter's import path to find the SDK.
+    script = _script(tmp_path, f"import sys\nsys.path[:0] = {sys.path!r}\n"
+                     + textwrap.dedent(SDK_SERVER), "sdk_server.py")
+    server = StdioServer(_spawn_for(script, None), allow_unmeasured=True)
+    await server.start()
+    try:
+        tools = await server.list_tools()
+        assert tools is not None and [t["name"] for t in tools] == ["echo"]
+        assert await server.call_with_flag("c1", "echo", {"text": "hi"}) == ("echo: hi", False)
     finally:
         await server.close()
 
@@ -425,7 +486,9 @@ def _paginated_list_server(tmp_path, pages):
         for line in sys.stdin:
             req = json.loads(line)
             if req["method"] == "tools/list":
-                requests.append(req["params"])
+                # The pages asked for; each request's _meta (the revision) is
+                # checked in test_each_request_names_the_revision_in_meta.
+                requests.append({{k: v for k, v in req["params"].items() if k != "_meta"}})
                 reply = pages[min(len(requests) - 1, len(pages) - 1)]
             else:
                 reply = {{"result": {{"content": [
