@@ -427,6 +427,21 @@ async def test_a_rerun_keeps_who_approved_what_did_not_change(tools_server):
         "2026-02-01T00:00:00Z", "bob")
 
 
+@pytest.mark.parametrize("existing", [{"tool_name": "weather.get"}, ["weather.get"]])
+async def test_a_catalog_to_replace_that_is_not_one_is_refused(tools_server, existing):
+    with pytest.raises(CatalogGenerationError, match="not a list of entries"):
+        await _generate(_spec(tools_server[0]), existing=existing)
+
+
+async def test_a_kept_entry_without_its_approval_stamp_takes_the_new_one(tools_server):
+    first = await _generate(_spec(tools_server[0]), now="2026-01-01T00:00:00Z", approved_by="alice")
+    for entry in first:
+        del entry["added_at"], entry["approved_by"]
+    second = await _generate(_spec(tools_server[0]), now="2026-02-01T00:00:00Z",
+                             approved_by="bob", existing=first)
+    assert {(e["added_at"], e["approved_by"]) for e in second} == {("2026-02-01T00:00:00Z", "bob")}
+
+
 # ── Checking ──────────────────────────────────────────────────────────────────
 
 
@@ -745,6 +760,27 @@ def test_pins_from_a_certificate_a_request_or_a_public_key(tls):
     assert pins_from_pem(public) == {"key-pinned": tls["key_pin"]}
     with pytest.raises(CatalogGenerationError, match="not a PEM"):
         pins_from_pem(b"not pem")
+
+
+def test_a_certificate_is_pinned_as_the_gateway_reads_it():
+    """A certificate a strict parser refuses (an encoded default) gets the pin the
+    gateway computes from its bytes; one whose bytes cannot be read is refused."""
+    import ssl
+
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from cmcp_runtime.catalog.generate import pins_from_pem
+    from cmcp_runtime.mcp import tls_pinning
+    from tests.unit.test_tls_key_pinning import _cert, _explicit_default, _resigned
+
+    der = _resigned(_cert(ec.generate_private_key(ec.SECP256R1())), _explicit_default)
+    pem = ssl.DER_cert_to_PEM_cert(der).encode()
+    assert pins_from_pem(pem + pem) == {  # a chain: its first certificate
+        "key-pinned": tls_pinning.key_fingerprint_from_der(der),
+        "cert-pinned": tls_pinning.fingerprint_from_der(der)}
+    broken = b"-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n"
+    with pytest.raises(CatalogGenerationError, match="not a readable certificate"):
+        pins_from_pem(broken)
 
 
 def test_cli_pin(tls, tmp_path):

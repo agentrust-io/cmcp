@@ -41,6 +41,7 @@ import asyncio
 import json
 import os
 import pathlib
+import re
 import socket
 import ssl
 import tempfile
@@ -348,14 +349,16 @@ def pins_from_pem(data: bytes) -> dict[str, str]:
         spki = public_key.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         return "SHA256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
 
-    try:
-        cert = x509.load_pem_x509_certificate(data)
-    except ValueError:
-        pass
-    else:
-        der = cert.public_bytes(Encoding.DER)
-        return {"key-pinned": tls_pinning.key_fingerprint_from_der(der),
-                "cert-pinned": tls_pinning.fingerprint_from_der(der)}
+    block = re.search(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", data, re.DOTALL)
+    if block is not None:
+        # Read as the gateway reads a peer's certificate: the key from its bytes,
+        # so a certificate a strict parser refuses still gets the gateway's pin.
+        try:
+            der = ssl.PEM_cert_to_DER_cert(block.group().decode("ascii"))
+            return {"key-pinned": tls_pinning.key_fingerprint_from_der(der),
+                    "cert-pinned": tls_pinning.fingerprint_from_der(der)}
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise CatalogGenerationError(f"not a readable certificate: {exc}") from exc
     try:
         return {"key-pinned": spki_pin(x509.load_pem_x509_csr(data).public_key())}
     except ValueError:
@@ -492,6 +495,9 @@ async def generate(
     """
     if not isinstance(approved_by, str) or not approved_by.strip():
         raise CatalogGenerationError("approved_by is required: who approves this catalog")
+    if existing is not None and not (
+            isinstance(existing, list) and all(isinstance(e, dict) for e in existing)):
+        raise CatalogGenerationError("the catalog being replaced is not a list of entries")
     stamp = now or datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     kept = {e.get("tool_name"): e for e in existing or []}
     entries: dict[str, dict[str, Any]] = {}
@@ -538,7 +544,8 @@ async def generate(
             entry = _entry(observed, tool, approved_by, stamp)
             before = kept.get(name)
             if before is not None and _same(before, entry):
-                entry["added_at"], entry["approved_by"] = before["added_at"], before["approved_by"]
+                entry["added_at"] = before.get("added_at", entry["added_at"])
+                entry["approved_by"] = before.get("approved_by", entry["approved_by"])
                 say(f"  = {name}  (unchanged)")
             else:
                 say(f"  + {name}  {entry['sensitivity_level']}/{entry['compliance_domain']}")
