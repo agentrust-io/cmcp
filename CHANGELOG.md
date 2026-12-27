@@ -160,9 +160,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `key-pinned` broke at every renewal although `docs/spec/tool-identity.md`
   promised it would not. `key-pinned` now hashes the certificate's public key
   (SubjectPublicKeyInfo, RFC 7469 `pin-sha256`) and `cert-pinned` the
-  certificate. A key-pinned entry that holds a certificate fingerprint is still
-  accepted, with a warning giving the key pin to use; replace it before the
-  server's next renewal.
+  certificate. The key is read from the certificate's bytes, so a certificate
+  the TLS handshake accepts but a strict parser refuses (an encoded default) can
+  be key-pinned too, and one whose key cannot be read is refused before the
+  request is sent. A key-pinned entry that holds a certificate fingerprint is
+  still accepted, with a warning giving the key pin to use; replace it before
+  the server's next renewal.
 
 - **`policy_rule_matched` named no policy.** It held the Cedar engine's summary
   (`Cedar (cedarpy): allowed`, or the deny's message), though
@@ -173,9 +176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and joined with `+`; `null` when no policy matched (a default deny), as the
   audit schema describes. An `advisory_deny` that only egress policy would have
   made names the egress policies, not the ingress permit; when both phases would
-  have denied, both. A deny on a Cedar evaluation error, which no policy decided, keeps
-  the error as before. Denies that come from no policy (a revoked signing key)
-  keep their reason.
+  have denied, both. A deny on a Cedar evaluation error, which no policy
+  decided, records the error, escaped the same way. Denies that come from no
+  policy (a revoked signing key) keep their reason. Policy annotations are read
+  with Cedar's own parser: a valueless annotation (`@advisory`) no longer drops
+  the annotations written before it, so that policy's `@id` names it and its
+  deny advice is returned.
 
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
@@ -292,10 +298,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code: `RESPONSE_SIZE_EXCEEDED` (was `POLICY_DENY`), `ATTESTATION_STALE`, and
   `CATALOG_DRIFT_DETECTED` (was the unregistered `CATALOG_DRIFT`). An upstream
   failure carries `UPSTREAM_UNAVAILABLE` or `UPSTREAM_TOOL_ERROR`, now
-  registered, and never any other text. A refusal from Cedar or from response
-  inspection stays `POLICY_DENY`, so a prompt-injected agent does not learn what
-  stopped it. An unknown tool is recognised by the proxy's exact reason, so a
-  policy reason that mentions a catalog is no longer reported as an unknown tool.
+  registered, and never any other text. A refusal from Cedar, from response
+  inspection, or by a policy signed by a revoked key stays `POLICY_DENY`, so a
+  prompt-injected agent does not learn what stopped it. An unknown tool is
+  recognised by the proxy's exact reason, so a policy reason that mentions a
+  catalog is no longer reported as an unknown tool.
   The registry now says which codes are sent, which are recorded in the audit
   chain only, and which are reserved.
 - The MCP endpoint answers `ping`, and an unknown method is a JSON-RPC error
