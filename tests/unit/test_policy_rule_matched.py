@@ -153,3 +153,28 @@ def test_rule_names_are_unambiguous():
     assert rule_name("100%+x") == "100%25%2Bx"
     assert joined_rules("b+a", None, "a", "c") == "a+b+c"
     assert joined_rules(None, None) is None
+
+
+# Cedar accepts an annotation with no value (``@advisory``); the @id beside it
+# must still name the policy, for a permit and a forbid alike.
+VALUELESS = (
+    '@advisory\n'
+    '@id("lookup-permitted") @logged\n'
+    'permit (principal, action == Action::"Lookup", resource);\n'
+    "\n"
+    '@id("no-wipe") @audited\n'
+    'forbid (principal, action == Action::"Wipe", resource);\n'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, decision, rule", [
+    ("lookup", "allow", "lookup-permitted"),
+    ("wipe", "deny", "no-wipe"),
+])
+async def test_a_valueless_annotation_keeps_the_declared_id(tool, decision, rule):
+    proxy, chain = _proxy(VALUELESS)
+    await proxy.call_tool("c1", tool, {})
+    [entry] = [e for e in chain.entries if e.entry_type == "tool_call"]
+    assert entry.policy_decision == decision
+    assert entry.policy_rule_matched == rule
