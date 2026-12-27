@@ -77,10 +77,11 @@ class _Server:
     """One TLS server per certificate; all of them trusted by the CA check."""
 
     def __init__(self, tmp_path, key, cert, name):
-        self.der = cert.public_bytes(serialization.Encoding.DER)
+        # A certificate, or its DER bytes as built by hand.
+        self.der = cert if isinstance(cert, bytes) else cert.public_bytes(serialization.Encoding.DER)
         self.cert_file = tmp_path / f"{name}.pem"
         key_file = tmp_path / f"{name}.key"
-        self.cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        self.cert_file.write_text(ssl.DER_cert_to_PEM_cert(self.der))
         key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
                                                serialization.PrivateFormat.PKCS8,
                                                serialization.NoEncryption()))
@@ -338,3 +339,109 @@ async def test_a_unix_socket_connection_is_pinned_as_well():
     assert (stream._pins, stream._rotation_mode) == (pins, "cert-pinned")
     with pytest.raises(tls_pinning.TLSPinMismatchError):
         await stream.start_tls(ssl.create_default_context())
+
+
+# ── A certificate's key, read from its bytes ─────────────────────────────────
+
+
+def _tlv(data: bytes, at: int = 0) -> tuple[int, bytes, int]:
+    tag, size, at = data[at], data[at + 1], at + 2
+    if size & 0x80:
+        count = size & 0x7F
+        size, at = int.from_bytes(data[at : at + count], "big"), at + count
+    return tag, data[at : at + size], at + size
+
+
+def _items(data: bytes) -> list[tuple[int, bytes]]:
+    out, at = [], 0
+    while at < len(data):
+        tag, value, at = _tlv(data, at)
+        out.append((tag, value))
+    return out
+
+
+def _der(tag: int, value: bytes) -> bytes:
+    size = len(value)
+    head = bytes([size]) if size < 0x80 else (
+        bytes([0x80 | ((size.bit_length() + 7) // 8)]) + size.to_bytes((size.bit_length() + 7) // 8, "big"))
+    return bytes([tag]) + head + value
+
+
+def _resigned(cert: x509.Certificate, change) -> bytes:
+    """*cert* with its TBSCertificate's elements changed by *change*, signed again
+    by the test CA: a certificate a strict parser may refuse but OpenSSL accepts."""
+    items = _items(_tlv(cert.tbs_certificate_bytes)[1])
+    tbs = _der(0x30, b"".join(_der(tag, value) for tag, value in change(items)))
+    signature = _CA_KEY.sign(tbs, ec.ECDSA(hashes.SHA256()))
+    algorithm = _der(0x30, _der(0x06, bytes.fromhex("2a8648ce3d040302")))  # ecdsa-with-SHA256
+    return _der(0x30, tbs + algorithm + _der(0x03, b"\x00" + signature))
+
+
+def _explicit_default(items):
+    """Write the ExtendedKeyUsage extension's critical FALSE out, which DER forbids."""
+    out = []
+    for tag, value in items:
+        if tag == 0xA3:  # [3] extensions
+            extensions = []
+            for _, ext in _items(_tlv(value)[1]):
+                fields = _items(ext)
+                if fields[0][1] == bytes.fromhex("551d25"):  # extKeyUsage
+                    fields.insert(1, (0x01, b"\x00"))
+                extensions.append(_der(0x30, b"".join(_der(t, v) for t, v in fields)))
+            value = _der(0x30, b"".join(extensions))
+        out.append((tag, value))
+    return out
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+async def test_a_key_pin_reads_a_certificate_a_strict_parser_refuses(tmp_path, servers):
+    """OpenSSL accepts an encoded default; cryptography's parser does not. The pin
+    is read from the certificate's bytes, so the server can still be key-pinned."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    der = _resigned(_cert(key), _explicit_default)
+    with pytest.raises(ValueError, match="EncodedDefault"):
+        x509.load_der_x509_certificate(der)
+    server = _Server(tmp_path, key, der, "lenient")
+    try:
+        spki = subprocess.run(
+            "openssl x509 -pubkey -noout | openssl pkey -pubin -outform der",
+            input=server.cert_file.read_bytes(), shell=True, capture_output=True,  # noqa: S602
+            check=True,
+        ).stdout
+        assert server.key_pin == "SHA256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode()
+        assert await _call(server.url, server.key_pin, "key-pinned") == "echo:test.echo"
+        with pytest.raises(UpstreamUnavailable, match="fingerprint does not match"):
+            await _call(server.url, servers["rotated"].key_pin, "key-pinned")
+    finally:
+        server.server.shutdown()
+
+
+def test_the_key_is_read_from_every_kind_of_certificate():
+    """The SubjectPublicKeyInfo read from the bytes is the one the key encodes, for
+    each key type, and for a version 1 certificate (no version element)."""
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+    def spki(key) -> bytes:
+        return key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+    for key in (ec.generate_private_key(ec.SECP384R1()), ed25519.Ed25519PrivateKey.generate(),
+                rsa.generate_private_key(public_exponent=65537, key_size=2048)):
+        assert tls_pinning.spki_from_der(_cert(key).public_bytes(serialization.Encoding.DER)) == spki(key)
+    key = ec.generate_private_key(ec.SECP256R1())
+    version_1 = _resigned(_cert(key), lambda items: [i for i in items if i[0] not in (0xA0, 0xA3)])
+    assert x509.load_der_x509_certificate(version_1).version == x509.Version.v1
+    assert tls_pinning.spki_from_der(version_1) == spki(key)
+
+
+@pytest.mark.parametrize("der", [
+    b"\x30", b"\x30\x02\x30\x00", b"\x30\x05\x30\x03\x02\x01", b"\x31\x00", b"\x30\x84\xff\xff\xff\xff",
+], ids=["truncated", "empty", "short", "not-a-sequence", "huge-length"])
+async def test_an_unreadable_certificate_matches_no_pin(der):
+    with pytest.raises(ValueError, match="certificate"):
+        tls_pinning.spki_from_der(der)
+    tls = _Handshaken(der)
+    stream = tls_pinning._PinnedStream(_Plain(tls), ("SHA256:" + "B" * 43 + "=",), "key-pinned")
+    with pytest.raises(tls_pinning.TLSPinMismatchError, match="unreadable certificate"):
+        await stream.start_tls(ssl.create_default_context())
+    assert tls.closed

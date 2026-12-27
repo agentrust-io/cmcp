@@ -79,17 +79,48 @@ def fingerprint_from_der(der: bytes) -> str:
     return "SHA256:" + base64.b64encode(hashlib.sha256(der).digest()).decode("ascii")
 
 
+def _element(data: bytes, start: int) -> tuple[int, int, int]:
+    """One DER element at *start*: (tag, where its value starts, where it ends)."""
+    if start + 2 > len(data):
+        raise ValueError("certificate: truncated element")
+    tag, size, at = data[start], data[start + 1], start + 2
+    if size & 0x80:
+        count = size & 0x7F
+        if not 1 <= count <= 4 or at + count > len(data):
+            raise ValueError("certificate: bad length")
+        size, at = int.from_bytes(data[at : at + count], "big"), at + count
+    if at + size > len(data):
+        raise ValueError("certificate: truncated element")
+    return tag, at, at + size
+
+
+def spki_from_der(der: bytes) -> bytes:
+    """The SubjectPublicKeyInfo of a DER certificate, its bytes as they appear in
+    it: what RFC 7469's pin-sha256 hashes. Read by walking the certificate's
+    elements, not by re-encoding its key, so a certificate the TLS handshake
+    accepted is read even where a strict parser would refuse it (an encoded
+    default, for one)."""
+    tag, at, _ = _element(der, 0)  # Certificate
+    if tag != 0x30:
+        raise ValueError("certificate: not a SEQUENCE")
+    tag, at, end = _element(der, at)  # TBSCertificate
+    if tag != 0x30:
+        raise ValueError("certificate: no TBSCertificate")
+    if at < end and der[at] == 0xA0:  # [0] version
+        at = _element(der, at)[2]
+    for _ in range(5):  # serialNumber, signature, issuer, validity, subject
+        at = _element(der, at)[2]
+    tag, _, spki_end = _element(der, at)
+    if tag != 0x30 or spki_end > end:
+        raise ValueError("certificate: no SubjectPublicKeyInfo")
+    return der[at:spki_end]
+
+
 def key_fingerprint_from_der(der: bytes) -> str:
     """Catalog-format fingerprint of the public key in a DER certificate: SHA-256
     of its SubjectPublicKeyInfo, as RFC 7469's pin-sha256. It stays the same when
     the certificate is renewed with the same key."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-
-    spki = x509.load_der_x509_certificate(der).public_key().public_bytes(
-        Encoding.DER, PublicFormat.SubjectPublicKeyInfo
-    )
-    return "SHA256:" + base64.b64encode(hashlib.sha256(spki).digest()).decode("ascii")
+    return "SHA256:" + base64.b64encode(hashlib.sha256(spki_from_der(der)).digest()).decode("ascii")
 
 
 #: Pin a certificate's public key (it survives renewal with the same key), or
@@ -204,9 +235,14 @@ class _PinnedStream(httpcore.AsyncNetworkStream):
         if not der:
             await tls_stream.aclose()
             raise TLSPinMismatchError(expected=expected, actual="<no peer certificate>")
-        if matched_pin(der, self._pins, self._rotation_mode) is None:
+        try:
+            matched = matched_pin(der, self._pins, self._rotation_mode)
+            actual = pin_of(der, self._rotation_mode)
+        except ValueError:  # a certificate whose key cannot be read matches no pin
+            matched, actual = None, "<unreadable certificate>"
+        if matched is None:
             await tls_stream.aclose()
-            raise TLSPinMismatchError(expected=expected, actual=pin_of(der, self._rotation_mode))
+            raise TLSPinMismatchError(expected=expected, actual=actual)
         return tls_stream
 
 
