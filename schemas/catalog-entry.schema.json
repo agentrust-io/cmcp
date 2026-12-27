@@ -38,7 +38,7 @@
         "tls_fingerprint": {
           "type": "string",
           "pattern": "^SHA256:[A-Za-z0-9+/=]{43,44}$",
-          "description": "TLS pin: \"SHA256:\" + base64(SHA-256). With rotation_mode key-pinned it hashes the certificate's public key (SubjectPublicKeyInfo, as RFC 7469 pin-sha256); with cert-pinned, the certificate (DER)."
+          "description": "TLS pin: \"SHA256:\" + base64(SHA-256). With rotation_mode key-pinned it hashes the certificate's public key (SubjectPublicKeyInfo, as RFC 7469 pin-sha256); with cert-pinned, the certificate (DER). cmcp catalog generate and cmcp catalog pin compute it."
         },
         "rotation_mode": {
           "type": "string",
