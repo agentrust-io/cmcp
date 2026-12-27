@@ -528,6 +528,34 @@ def test_deny_response_does_not_include_internal_reason():
     assert body["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
 
 
+def test_a_revoked_policy_key_is_sent_as_a_policy_deny():
+    """docs/spec/error-codes.md: POLICY_SIGNING_KEY_REVOKED is audit only on the wire."""
+    from cmcp_runtime.errors import PolicySigningKeyRevoked
+
+    proxy = MagicMock()
+    proxy._catalog = MagicMock()
+    proxy._catalog.entries = {}
+    proxy.call_tool = AsyncMock(return_value=MagicMock(
+        allowed=False,
+        deny_reason=str(PolicySigningKeyRevoked("policy signed by a revoked policy signing key")),
+        audit_entry_hash="sha256:" + "a" * 64,
+        would_have_denied=False,
+        latency_us=0,
+        advice=None,
+    ))
+    with patch("cmcp_runtime.mcp.server.StatelessKernel"):
+        server = MCPServer(proxy)
+    client = TestClient(server.app, raise_server_exceptions=False)
+    resp = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "t", "arguments": {}}, "id": 1},
+    )
+    body = resp.json()
+    assert resp.status_code == 200 and body["result"]["isError"] is True
+    assert body["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
+    assert "revoked" not in str(body)
+
+
 def test_upstream_error_is_a_tool_error_not_a_deny():
     proxy = MagicMock()
     proxy._catalog = MagicMock()
