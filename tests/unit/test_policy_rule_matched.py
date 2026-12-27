@@ -178,3 +178,23 @@ async def test_a_valueless_annotation_keeps_the_declared_id(tool, decision, rule
     [entry] = [e for e in chain.entries if e.entry_type == "tool_call"]
     assert entry.policy_decision == decision
     assert entry.policy_rule_matched == rule
+
+
+@pytest.mark.asyncio
+async def test_an_evaluation_error_joined_with_egress_policies_stays_one_part():
+    """An ingress evaluation error (it names the attribute "a+b") and an egress
+    forbid, in advisory mode: the error is escaped like a name, so "+" still only
+    separates the parts."""
+    policy = (
+        '@id("allow-lookup")\npermit (principal, action == Action::"Lookup", resource);\n\n'
+        '@id("needs-flag")\nforbid (principal, action == Action::"Lookup", resource)'
+        ' when { !context.egress && context["a+b"] == 1 };\n\n'
+        + EGRESS_ONLY.split("\n\n")[1]
+    )
+    proxy, chain = _proxy(policy, EnforcementMode.ADVISORY)
+    await proxy.call_tool("c1", "lookup", {})
+    [entry] = [e for e in chain.entries if e.entry_type == "tool_call"]
+    assert entry.policy_decision == "advisory_deny"
+    error, egress = entry.policy_rule_matched.split("+")
+    assert error.startswith("Cedar evaluation error:") and "`a%2Bb`" in error
+    assert egress == "egress-stop"

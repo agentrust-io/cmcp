@@ -245,9 +245,11 @@ class PolicyEvaluator:
         evaluation_ms = result.evaluation_ms or 0.0
         # The policies that decided, not the engine's summary. A fail-closed
         # deny on an evaluation error was decided by no policy: there the error
-        # itself is the record of why.
+        # itself is the record of why, escaped like a name, since it may be
+        # joined with the egress policies' names.
+        reason = result.reason
         rule = (
-            result.reason
+            (rule_name(reason) if isinstance(reason, str) else reason)
             if getattr(result, "error", None)
             else self._rule_for(tuple(getattr(result, "policy_ids", ())))
         )
