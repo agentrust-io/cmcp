@@ -38,6 +38,17 @@ def upstream_is_error(result: Any) -> bool:
     return isinstance(result, dict) and result.get("isError") is True
 
 
+def request_meta() -> dict[str, Any]:
+    """The ``_meta`` every 2026-07-28 request carries in place of the removed
+    ``initialize`` handshake: the revision, this client, and its capabilities.
+    Shared by the HTTP and stdio transports, so both speak the same revision."""
+    return {
+        _META_VERSION: PROTOCOL_VERSION,
+        _META_CLIENT_INFO: {"name": "cmcp-runtime", "version": __version__},
+        _META_CLIENT_CAPABILITIES: {},
+    }
+
+
 def build_request(
     request_id: str,
     method: str,
@@ -47,11 +58,7 @@ def build_request(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build a modern stateless MCP request and its mirrored HTTP headers."""
     body_params = dict(params)
-    body_params["_meta"] = {
-        _META_VERSION: PROTOCOL_VERSION,
-        _META_CLIENT_INFO: {"name": "cmcp-runtime", "version": __version__},
-        _META_CLIENT_CAPABILITIES: {},
-    }
+    body_params["_meta"] = request_meta()
     body = {
         "jsonrpc": "2.0",
         "id": request_id,

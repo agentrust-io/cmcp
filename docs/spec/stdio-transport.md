@@ -156,7 +156,10 @@ the launch measurement and must be reported as a distinct evidence class, not fo
 2. **stderr.** The implementation logs diagnostics through the gateway logger and records a byte count in evidence. MCP servers write diagnostics there. Capturing it into the audit chain risks
    payload leakage into an artifact meant to be shareable; discarding it loses the only
    signal when a child misbehaves.
-3. **Framing.** Implemented as fail-closed newline-delimited JSON-RPC. A child that writes an unframed
+3. **Framing.** Implemented as fail-closed newline-delimited JSON-RPC. Each request carries the
+   MCP 2026-07-28 protocol metadata in `params._meta` (the revision, the client and its
+   capabilities), as the HTTP transport sends it; that revision has no `initialize`
+   handshake. A child that writes an unframed
    blob, or writes to stdout for logging, desynchronizes the stream. The reader must treat
    a parse failure as a fatal session error rather than resynchronizing, because
    resynchronizing means guessing which bytes were a response.

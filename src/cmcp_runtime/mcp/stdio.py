@@ -48,7 +48,7 @@ from typing import Any
 
 from cmcp_runtime.errors import ConfigError, UpstreamToolError, UpstreamUnavailable
 from cmcp_runtime.mcp.discovery import DiscoveryError, collect_tools
-from cmcp_runtime.mcp.streamable_http import upstream_is_error
+from cmcp_runtime.mcp.streamable_http import request_meta, upstream_is_error
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +297,10 @@ class StdioServer:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise UpstreamUnavailable("stdio server is not running")
 
+        # MCP 2026-07-28 has no initialize handshake: each request names the
+        # revision and client in _meta, as the HTTP transport sends it. Without
+        # it a server on that revision refuses the request.
+        params = {**params, "_meta": {**(params.get("_meta") or {}), **request_meta()}}
         request = {"jsonrpc": "2.0", "id": call_id, "method": method, "params": params}
         line = json.dumps(request, separators=(",", ":")).encode() + b"\n"
 
