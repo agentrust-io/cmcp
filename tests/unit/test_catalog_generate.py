@@ -692,6 +692,34 @@ async def test_check_reports_a_rotation_to_promote(tls_server, tls):
     assert found.change == "rotated" and tls["key_pin"] in found.detail
 
 
+@pytest.mark.parametrize("order", [lambda e: e, lambda e: e[::-1]], ids=["as-written", "reversed"])
+async def test_check_asks_with_each_identity_a_server_is_pinned_with(tls_server, order):
+    url, handler = tls_server
+    handler.tools = [WEATHER, DEBUG]
+    entries = await _generate(_spec(url))
+    assert await check(order(entries)) == []  # one identity: nothing to report
+    for entry in entries:
+        if entry["tool_name"] == "weather.get":
+            entry["server"]["tls_fingerprint"] = OTHER_PIN  # the gateway refuses this entry
+    handler.tools = [WEATHER, dict(DEBUG, description="Changed")]
+    found = sorted((d.change, d.tool_name) for d in await check(order(entries)))
+    assert found == [("changed", "weather.debug"), ("identity", "*")]
+    [identity] = [d for d in await check(order(entries)) if d.change == "identity"]
+    assert identity.detail.endswith("(for weather.get)")
+
+
+async def test_check_reports_no_new_tool_approved_under_the_servers_other_identity(tls_server, tls):
+    url, handler = tls_server
+    handler.tools = [WEATHER, DEBUG]
+    entries = await _generate(_spec(url))
+    for entry in entries:
+        if entry["tool_name"] == "weather.get":  # pinned for a rotation, the other is not
+            entry["server"]["tls_fingerprint"] = OTHER_PIN
+            entry["server"]["next_tls_fingerprints"] = [tls["key_pin"]]
+    [found] = await check(entries)
+    assert found.change == "rotated" and found.detail.startswith(f"{url} (for weather.get) ")
+
+
 async def test_check_reports_a_legacy_pin_and_still_compares_tools(tls_server, tls):
     url, handler = tls_server
     [entry] = await _generate(_spec(url))

@@ -45,6 +45,7 @@ import re
 import socket
 import ssl
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -639,6 +640,10 @@ async def check(
 
     A tool cMCP cannot serve (an upper-case name) is never reported as new, nor
     is one the servers file *specs* excludes: both were left out on purpose.
+
+    Entries are grouped by the identity the gateway enforces for each of them
+    (_identity), not by server: two entries for one server with different pins
+    are each asked with their own, as the gateway connects for each.
     """
     catalog = catalog_from_entries(
         entries,
@@ -646,30 +651,39 @@ async def check(
         extra_compliance_domains=extra_compliance_domains,
     )
     excluded = {spec.label: spec.exclude for spec in specs or []}
-    by_server: dict[str, tuple[ServerSpec, list[dict[str, Any]]]] = {}
+    by_identity: dict[tuple[Any, ...], tuple[ServerSpec, list[dict[str, Any]]]] = {}
+    approved_at: dict[str, set[str]] = {}
     for entry in entries:
         spec = _spec_from_entry(entry)
-        by_server.setdefault(spec.label, (spec, []))[1].append(entry)
+        by_identity.setdefault(_identity(spec), (spec, []))[1].append(entry)
+        approved_at.setdefault(spec.label, set()).add(entry["tool_name"])
+    identities = Counter(spec.label for spec, _ in by_identity.values())
     differences: list[Difference] = []
-    for label, (spec, approved) in sorted(by_server.items()):
+    reported_new: set[tuple[str, str]] = set()
+    for spec, approved in sorted(
+            by_identity.values(), key=lambda g: (g[0].label, min(e["tool_name"] for e in g[1]))):
+        label = spec.label
+        # A server pinned more than one way: say which entries each finding is about.
+        of = "" if identities[label] == 1 else (
+            " (for " + ", ".join(sorted(e["tool_name"] for e in approved)) + ")")
         try:
             observed = await observe(spec)
         except ServerIdentityMismatch as exc:
-            differences.append(Difference("*", "identity", str(exc)))
+            differences.append(Difference("*", "identity", f"{exc}{of}"))
             continue
         except CatalogGenerationError as exc:
-            differences.append(Difference("*", "unreachable", str(exc)))
+            differences.append(Difference("*", "unreachable", f"{exc}{of}"))
             continue
         if observed.legacy_pin:
             differences.append(Difference(
                 "*", "legacy-pin",
-                f"{label}: key-pinned, but the pin is a certificate hash; regenerate with "
+                f"{label}{of}: key-pinned, but the pin is a certificate hash; regenerate with "
                 f"--replace to pin the key {observed.tls_fingerprint}",
             ))
         elif observed.matched_pin and observed.matched_pin != spec.tls_fingerprint:
             differences.append(Difference(
                 "*", "rotated",
-                f"{label} now presents its backup pin {observed.matched_pin}: make it "
+                f"{label}{of} now presents its backup pin {observed.matched_pin}: make it "
                 "tls_fingerprint and drop the old pin",
             ))
         advertised = {t.get("name"): t for t in observed.tools}
@@ -683,9 +697,19 @@ async def check(
                     tool):
                 differences.append(Difference(entry["tool_name"], "changed", label))
         for name in sorted(str(n) for n in advertised):
-            if _catalogable(name) and name not in excluded.get(label, ()):
+            if (_catalogable(name) and name not in approved_at[label]
+                    and name not in excluded.get(label, ()) and (label, name) not in reported_new):
+                reported_new.add((label, name))
                 differences.append(Difference(name, "new", label))
     return differences
+
+
+def _identity(spec: ServerSpec) -> tuple[Any, ...]:
+    """The server identity the gateway enforces for an entry: the fields of
+    its connection key (mcp.proxy._server_execution_key)."""
+    return (spec.transport, spec.url, spec.tls_fingerprint, spec.rotation_mode,
+            spec.next_tls_fingerprints, spec.spiffe_id, spec.command, spec.args,
+            spec.measure_target, spec.binary_digest)
 
 
 def _spec_from_entry(entry: dict[str, Any]) -> ServerSpec:
