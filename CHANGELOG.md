@@ -38,7 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without `--replace`, which keeps the approval of unchanged entries.
   `--interactive` confirms each server and each tool. `cmcp catalog check`
   loads a catalog as the gateway does, then compares it with what its servers
-  advertise now, judging drift as the gateway does, and exits 1 on any
+  advertise now, asking with each identity an entry pins (as the gateway
+  connects per entry) and judging drift as the gateway does, and exits 1 on any
   difference, for CI, including a server that now presents its backup pin
   (`rotated`). `cmcp catalog pin` prints the pins of a certificate, certificate
   request or public key. See `docs/tutorials/tool-catalog-authoring.md`.
@@ -182,6 +183,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with Cedar's own parser: a valueless annotation (`@advisory`) no longer drops
   the annotations written before it, so that policy's `@id` names it and its
   deny advice is returned.
+- **Breaking:** a policy bundle in which two policies would share a name in
+  `policy_rule_matched`, an `@id` used twice or equal to the positional id of a
+  policy without one, is refused at load, since the audit could not say which
+  of them decided. At startup the gateway does not start; on reload the bundle
+  in force is kept. `cmcp validate-bundle` reports it before deployment. Give
+  each policy a distinct `@id`.
 
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
