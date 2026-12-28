@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from cmcp_runtime.config import Config, EnforcementMode
 from cmcp_runtime.errors import PolicyDeny
-from cmcp_runtime.policy.annotations import parse_policy_annotations
+from cmcp_runtime.policy.annotations import parse_policy_annotations, policy_names
 from cmcp_runtime.policy.bundle import PolicyBundle, PolicyStore
 from cmcp_runtime.policy.cedar import CedarBackend
 from cmcp_runtime.policy.decisions import Decision, decision_for_deny
@@ -121,6 +121,7 @@ class PolicyEvaluator:
 
         self._backend = CedarBackend(policy_content=combined_policy)
         self._annotations = parse_policy_annotations(combined_policy)
+        self._names = policy_names(combined_policy)
         logger.info(
             "PolicyEvaluator ready: bundle_hash=%s enforcement=%s backend=%s",
             initial_bundle.bundle_hash,
@@ -138,6 +139,7 @@ class PolicyEvaluator:
             )
             self._backend = CedarBackend(policy_content=combined_policy)
             self._annotations = parse_policy_annotations(combined_policy)
+            self._names = policy_names(combined_policy)
             self._current_hash = bundle.bundle_hash
             logger.info("PolicyEvaluator backend refreshed: new_hash=%s", self._current_hash)
         # #552 asks for a refresh on **every** policy-bundle reload, not only on the
@@ -208,9 +210,9 @@ class PolicyEvaluator:
         (docs/spec/attestation.md): each policy's ``@id`` annotation, or the id
         Cedar gave it by position (``policy0``, ...) when it has none, escaped
         (rule_name), sorted (Cedar reports them in no set order) and joined with
-        ``+``. None when no policy matched (a default deny)."""
-        return joined_rules(*(
-            rule_name(self._annotations.get(pid, {}).get("id") or pid) for pid in policy_ids))
+        ``+``. None when no policy matched (a default deny). policy_names
+        refuses a bundle in which two policies would have one name."""
+        return joined_rules(*(rule_name(self._names.get(pid, pid)) for pid in policy_ids))
 
     def evaluate(self, context: dict[str, Any]) -> PolicyDecision:
         """

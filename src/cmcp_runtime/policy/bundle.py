@@ -29,6 +29,7 @@ from cmcp_runtime.errors import (
     PolicySignatureInvalid,
     PolicySigningKeyRevoked,
 )
+from cmcp_runtime.policy.annotations import policy_names
 
 logger = logging.getLogger(__name__)
 
@@ -588,6 +589,10 @@ def load_policy_bundle(
         # first reload that the running bundle's version was never comparable is
         # worse than refusing to start with it.
         parse_bundle_version(manifest.version)
+
+    # After the hash and signature, so a tampered bundle is refused as that. Joined
+    # as PolicyEvaluator joins them, so the positional ids are the ones it sees.
+    policy_names("\n\n".join(content for _, content in sorted(policy_files.items())))
 
     return PolicyBundle(
         manifest=manifest,

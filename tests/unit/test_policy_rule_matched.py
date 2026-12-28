@@ -155,6 +155,58 @@ def test_rule_names_are_unambiguous():
     assert joined_rules(None, None) is None
 
 
+LOOKUP = 'permit (principal, action == Action::"Lookup", resource);\n'
+
+
+@pytest.mark.parametrize("policy, clash", [
+    ('@id("lookup")\n' + LOOKUP + '\n@id("lookup")\n' + LOOKUP, "'lookup' names policy0, policy1"),
+    ('@id("policy1")\n' + LOOKUP + "\n" + LOOKUP, "'policy1' names policy0, policy1"),  # no @id
+], ids=["one-id-twice", "id-is-another-policys-position"])
+def test_a_bundle_in_which_two_policies_share_a_name_is_refused(policy, clash, tmp_path):
+    """Both would decide this call, and the record could name only one of them."""
+    import json
+    import re
+
+    from cmcp_runtime.errors import ConfigError
+    from cmcp_runtime.policy.bundle import load_policy_bundle
+    from tests.unit.test_policy_bundle import MANIFEST, SCHEMA
+
+    with pytest.raises(ConfigError, match=re.escape(clash)):
+        PolicyEvaluator(_bundle(policy), _make_config())
+    (tmp_path / "manifest.json").write_text(json.dumps(MANIFEST))
+    (tmp_path / "schema.cedarschema").write_text(SCHEMA)
+    (tmp_path / "policies.cedar").write_text(policy)
+    with pytest.raises(ConfigError, match=re.escape(clash)):
+        load_policy_bundle(str(tmp_path))
+
+
+@pytest.mark.parametrize("policy, rule", [
+    ('@id("lookup")\n' + LOOKUP + '\n@id("lookup-too")\n' + LOOKUP, "lookup+lookup-too"),
+    ('@id("policy7")\n' + LOOKUP + "\n" + LOOKUP, "policy1+policy7"),  # no policy7 to clash with
+], ids=["distinct-ids", "positional-looking-id"])
+def test_policies_with_distinct_names_are_each_recorded(policy, rule):
+    assert PolicyEvaluator(_bundle(policy), _make_config()).evaluate(CONTEXT).rule_matched == rule
+
+
+def test_a_reload_to_a_bundle_whose_policies_share_a_name_keeps_the_current_one(tmp_path):
+    import json
+    from unittest.mock import patch
+
+    from cmcp_runtime.policy.bundle import PolicyStore, load_policy_bundle
+    from tests.unit.test_policy_bundle import MANIFEST, SCHEMA
+
+    (tmp_path / "manifest.json").write_text(json.dumps(MANIFEST))
+    (tmp_path / "schema.cedarschema").write_text(SCHEMA)
+    (tmp_path / "policies.cedar").write_text('@id("lookup")\n' + LOOKUP)
+    current = load_policy_bundle(str(tmp_path))
+    store = PolicyStore(bundle=current, bundle_path=str(tmp_path), reload_interval_seconds=30)
+    (tmp_path / "policies.cedar").write_text('@id("lookup")\n' + LOOKUP + '\n@id("lookup")\n' + LOOKUP)
+    with patch("cmcp_runtime.policy.bundle.time") as clock:
+        clock.monotonic.return_value = store._last_reload_at + 31
+        assert store.reload_if_stale() is False  # refused, logged, retried next interval
+    assert store.bundle is current
+
+
 # Cedar accepts an annotation with no value (``@advisory``); the @id beside it
 # must still name the policy, for a permit and a forbid alike.
 VALUELESS = (
