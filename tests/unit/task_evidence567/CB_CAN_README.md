@@ -18,6 +18,21 @@ even if the witnesses agree. Repeated operands also cannot establish joint
 context coverage or composite cancellation authority. These checks preserve
 the distinction between the acknowledged task list and subscriber authority.
 
+CB-05 and cancellation first decode exact captured bytes as UTF-8 JSON objects;
+malformed, non-object, duplicate-member or non-JSON constant payloads do not
+establish a relation. The listen and cancellation request require their
+respective observation kinds, JSON-RPC 2.0, a typed string/integer ID (not a
+Boolean), and no result/error member. The acknowledgement is a notification
+of the expected kind, has no ID/result/error, and both listen and ack require
+a notifications object. The ack alone supplies the accepted task list (whose
+entries must be nonempty strings); an empty list remains an explicit complete
+list. Cancellation needs nonempty method and taskId; a different captured
+method can still bind as an operand without earning cancellation authority.
+An unknown operand name or extra CAN-02 commitment prevents joint coverage;
+evaluation lists contain only nonempty strings. Duplicate trusted role names
+are ambiguous, even when their keys agree. These are fixture guards, not
+live-client authentication or a new protocol.
+
 ## Evidence and trust premises
 
 `Trust` fixes expected source, client, task, scope, evaluation ID/instant,

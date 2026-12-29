@@ -560,3 +560,209 @@ def test_native_ack_requires_jsonrpc_2(world, message, version):
     assert subscription_acceptance(
         PROFILE, changed.listen, changed.ack, acknowledgement(changed)
     ).disposition == (E if version == "2.0" else N)
+
+
+def _assert_cancel_positive(world):
+    assert cancellation(PROFILE, cancel_evidence(world)).authority.disposition == E
+
+
+def _assert_ack_positive(world):
+    assert subscription_acceptance(
+        PROFILE, world.listen, world.ack, acknowledgement(world)
+    ).disposition == E
+
+
+@pytest.mark.parametrize("case", [
+    "version-missing", "version-wrong", "id-missing", "id-null",
+    "id-list", "id-bool", "result", "error", "kind",
+])
+def test_cancel_envelope_guard(world, case):
+    _assert_cancel_positive(world)
+    data = world.request.data
+    kind = world.request.kind
+    if case == "version-missing":
+        del data["jsonrpc"]
+    elif case == "version-wrong":
+        data["jsonrpc"] = "1.0"
+    elif case == "id-missing":
+        del data["id"]
+    elif case.startswith("id-"):
+        data["id"] = {"id-null": None, "id-list": [], "id-bool": True}[case]
+    elif case in {"result", "error"}:
+        data[case] = {}
+    else:
+        kind = "request_observed"
+    changed = replace(world, request=replace(world.request, kind=kind, payload=canonical(data)))
+    # All witnesses are freshly issued on the altered exact occurrence.
+    result = cancellation(PROFILE, cancel_evidence(changed))
+    assert result.authority.disposition == N
+    assert all(boundary.disposition == N for _, boundary in result.bindings)
+
+
+@pytest.mark.parametrize("name,mutation", [
+    ("action", "missing"), ("action", "empty"), ("action", "non-string"),
+    ("resource", "missing"), ("resource", "empty"), ("resource", "non-string"),
+])
+def test_cancel_missing_operand_is_not_a_binding(world, name, mutation):
+    _assert_cancel_positive(world)
+    data = world.request.data
+    parent, field = (data, "method") if name == "action" else (data["params"], "taskId")
+    if mutation == "missing":
+        del parent[field]
+    else:
+        parent[field] = "" if mutation == "empty" else True
+    changed = replace(world, request=replace(world.request, payload=canonical(data)))
+    evidence = cancel_evidence(changed)
+    bindings = tuple((key, signed(
+        f"CAN-01/{name}", changed.request, client=PROFILE.client, value="",
+        evaluations=[PROFILE.evaluation], valid_from=123400, valid_until=123500,
+    ) if key == name else witness) for key, witness in evidence.bindings)
+    result = cancellation(PROFILE, replace(evidence, bindings=bindings,
+                                          joint=joint_context(changed, bindings)))
+    assert dict(result.bindings)[name].disposition == N
+    assert result.authority.disposition == N
+
+
+@pytest.mark.parametrize("case", [
+    "id-null", "id-list", "id-bool", "params-missing", "params-list",
+    "notifications-missing", "notifications-list", "listen-kind", "ack-kind",
+    "listen-result", "listen-error", "ack-result", "ack-error",
+    "ack-params-missing", "ack-params-list", "ack-notifications-missing",
+    "ack-notifications-list", "empty-ack-task",
+])
+def test_cb05_strict_supporting_envelopes(world, case):
+    _assert_ack_positive(world)
+    request, ack = world.listen.data, world.ack.data
+    listen_kind, ack_kind = world.listen.kind, world.ack.kind
+    if case.startswith("id-"):
+        request["id"] = {"id-null": None, "id-list": [], "id-bool": True}[case]
+    elif case == "params-missing":
+        del request["params"]
+    elif case == "params-list":
+        request["params"] = []
+    elif case == "notifications-missing":
+        del request["params"]["notifications"]
+    elif case == "notifications-list":
+        request["params"]["notifications"] = []
+    elif case == "listen-kind":
+        listen_kind = "notification_observed"
+    elif case == "ack-kind":
+        ack_kind = "response_observed"
+    elif case in {"listen-result", "listen-error"}:
+        request[case.removeprefix("listen-")] = {}
+    elif case in {"ack-result", "ack-error"}:
+        ack[case.removeprefix("ack-")] = {}
+    elif case == "ack-params-missing":
+        del ack["params"]
+    elif case == "ack-params-list":
+        ack["params"] = []
+    elif case == "ack-notifications-missing":
+        del ack["params"]["notifications"]
+    elif case == "ack-notifications-list":
+        ack["params"]["notifications"] = []
+    else:
+        ack["params"]["notifications"]["taskIds"].append("")
+    changed = replace(
+        world, listen=replace(world.listen, kind=listen_kind, payload=canonical(request)),
+        ack=replace(world.ack, kind=ack_kind, payload=canonical(ack)),
+    )
+    assert subscription_acceptance(
+        PROFILE, changed.listen, changed.ack, acknowledgement(changed)
+    ).disposition == N
+
+
+@pytest.mark.parametrize("part", ["request", "listen", "ack"])
+@pytest.mark.parametrize("case", ["array", "null", "invalid-json", "utf8", "duplicate-key", "non-json-constant", "nested-duplicate"])
+def test_cb_can_payload_decode_fails_closed(world, part, case):
+    if part == "request":
+        _assert_cancel_positive(world)
+    else:
+        _assert_ack_positive(world)
+    original = getattr(world, part)
+    raw = {"array": b"[]", "null": b"null", "invalid-json": b"{", "utf8": b"\xff"}.get(case)
+    if case == "duplicate-key":
+        # Retain the valid last value and all other fields; last-wins would pass.
+        raw = b'{"method":"other",' + original.payload[1:]
+    elif case == "non-json-constant":
+        raw = b'{"extra":NaN,' + original.payload[1:]
+    elif case == "nested-duplicate":
+        raw = b'{"extra":{"a":1,"a":2},' + original.payload[1:]
+    changed = replace(world, **{part: replace(original, payload=raw)})
+    if part == "request":
+        assert cancellation(PROFILE, cancel_evidence(changed)).authority.disposition == N
+    else:
+        assert subscription_acceptance(
+            PROFILE, changed.listen, changed.ack, acknowledgement(changed)
+        ).disposition == N
+
+
+def test_cb05_requested_list_does_not_decide_acceptance(world):
+    data = world.listen.data
+    data["params"]["notifications"]["taskIds"] = ["other-task"]
+    changed = replace(world, listen=replace(world.listen, payload=canonical(data)))
+    assert subscription_acceptance(
+        PROFILE, changed.listen, changed.ack, acknowledgement(changed)
+    ).disposition == E
+
+
+def test_can_unknown_operand_rejected(world):
+    _assert_cancel_positive(world)
+    evidence = cancel_evidence(world)
+    extended = evidence.bindings + (("unexpected", None),)
+    result = cancellation(PROFILE, replace(evidence, bindings=extended))
+    assert all(boundary.disposition == E for _, boundary in result.bindings)
+    assert result.joint.disposition == result.authority.disposition == N
+
+
+def test_can_extra_joint_commitment_rejected(world):
+    _assert_cancel_positive(world)
+    evidence = cancel_evidence(world)
+    fields = json.loads(evidence.joint.body)
+    fields["bindings"]["unexpected"] = "0" * 64
+    joint = signed("CAN-02", world.request, evaluation=fields["evaluation"],
+                   bindings=fields["bindings"])
+    result = cancellation(PROFILE, replace(evidence, joint=joint))
+    assert all(boundary.disposition == E for _, boundary in result.bindings)
+    assert result.joint.disposition == result.authority.disposition == N
+
+
+@pytest.mark.parametrize("value", [None, True, 123, ""])
+def test_can_context_list_has_only_nonempty_strings(world, value):
+    _assert_cancel_positive(world)
+    evidence = cancel_evidence(world)
+    fields = json.loads(dict(evidence.bindings)["principal"].body)
+    fields.pop("boundary")
+    fields.pop("subject")
+    fields["evaluations"].append(value)
+    bindings = tuple((name, signed("CAN-01/principal", world.request, **fields)
+                      if name == "principal" else witness)
+                     for name, witness in evidence.bindings)
+    result = cancellation(PROFILE, replace(evidence, bindings=bindings,
+                                          joint=joint_context(world, bindings)))
+    assert all(boundary.disposition == E for _, boundary in result.bindings)
+    assert result.joint.disposition == result.authority.disposition == N
+
+
+@pytest.mark.parametrize("role", ["cancel-client", "CAN-01/principal", "CB-05"])
+@pytest.mark.parametrize("prepend", [True, False])
+def test_trust_has_no_duplicate_roles(world, role, prepend):
+    _assert_cancel_positive(world)
+    _assert_ack_positive(world)
+    duplicate = ((role, dict(PROFILE.keys)[role]),)
+    profile = replace(PROFILE, keys=duplicate + PROFILE.keys if prepend else PROFILE.keys + duplicate)
+    if role == "CB-05":
+        assert subscription_acceptance(
+            profile, world.listen, world.ack, acknowledgement(world)
+        ).disposition == N
+    else:
+        assert cancellation(profile, cancel_evidence(world)).authority.disposition == N
+
+
+
+def test_string_request_ids_remain_usable(world):
+    listen, request = world.listen.data, world.request.data
+    listen["id"], request["id"] = "listen-id", "cancel-id"
+    changed = replace(world, listen=replace(world.listen, payload=canonical(listen)),
+                      request=replace(world.request, payload=canonical(request)))
+    _assert_cancel_positive(changed)
+    _assert_ack_positive(changed)

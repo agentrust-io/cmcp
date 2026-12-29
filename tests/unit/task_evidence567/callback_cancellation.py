@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 from .accounting import Accounting, Submission, _account
 from .authority_origin import (
@@ -22,7 +22,7 @@ from .authority_origin import (
     Boundary,
     evaluate_authority,
 )
-from .observations import FixtureProfile, Observation, Witness, canonical
+from .observations import FixtureProfile, Observation, Witness, canonical, typed_id
 
 CB_BOUNDARIES = tuple(f"CB-{index:02d}" for index in range(1, 8))
 OPERANDS = ("principal", "action", "resource", "scope", "instant")
@@ -46,11 +46,51 @@ class Trust:
 
     def read(self, role: str, witness: Witness | None) -> dict[str, Any] | None:
         keys = dict(self.keys)
+        if len(keys) != len(self.keys):
+            return None  # An ambiguous trust-role assignment supplies no authority.
         key = keys.get(role)
         if key is None:
             return None
         # Reuse #701's exact signature/canonical-byte verification.
         return FixtureProfile(key, ()).read(witness, role)
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("duplicate JSON member")
+        result[name] = value
+    return result
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _message(observation: Observation) -> dict[str, Any] | None:
+    """Only this fixture's raw message inputs require strict object decoding."""
+    try:
+        data = json.loads(observation.payload.decode("utf-8"),
+                          object_pairs_hook=_unique_members, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _request(data: dict[str, Any]) -> bool:
+    return (data.get("jsonrpc") == "2.0" and typed_id(data) is not None
+            and "result" not in data and "error" not in data)
+
+
+def _notifications(data: dict[str, Any]) -> dict[str, Any] | None:
+    params = data.get("params")
+    notifications = params.get("notifications") if isinstance(params, dict) else None
+    return notifications if isinstance(notifications, dict) else None
+
+
+def _nonempty_text(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value)
 
 
 def _subject(
@@ -145,18 +185,19 @@ def subscription_acceptance(
     body = _subject(profile, "CB-05", acknowledged, witness)
     if body is None or body.get("listen") != listen.commitment or body.get("complete") is not True:
         return _result(NOT_ESTABLISHED, "complete_exact_ack_exchange_binding_missing")
-    request, notification = listen.data, acknowledged.data
-    if (request.get("jsonrpc") != "2.0"
-            or notification.get("jsonrpc") != "2.0"
+    request, notification = _message(listen), _message(acknowledged)
+    if (request is None or notification is None
+            or listen.kind != "request_observed" or acknowledged.kind != "notification_observed"
+            or not _request(request)
             or request.get("method") != "subscriptions/listen"
-            or "id" not in request
+            or _notifications(request) is None
+            or notification.get("jsonrpc") != "2.0"
             or notification.get("method") != "notifications/subscriptions/acknowledged"
-            or "id" in notification):
+            or "id" in notification or "result" in notification or "error" in notification):
         return _result(NOT_ESTABLISHED, "not_native_listen_and_acknowledged_notification")
-    params = notification.get("params")
-    notifications = params.get("notifications") if isinstance(params, dict) else None
-    tasks = notifications.get("taskIds") if isinstance(notifications, dict) else None
-    if not isinstance(tasks, list) or not all(isinstance(task, str) for task in tasks):
+    notifications = _notifications(notification)
+    tasks = None if notifications is None else notifications.get("taskIds")
+    if not isinstance(tasks, list) or not all(_nonempty_text(task) for task in tasks):
         return _result(NOT_ESTABLISHED, "no_complete_accepted_task_list")
     if profile.task not in tasks:
         return _result(CONTRADICTION, "task_absent_from_this_complete_ack_only")
@@ -202,12 +243,15 @@ class CancellationResult:
 
 
 def cancellation(profile: Trust, evidence: Cancellation) -> CancellationResult:
-    data = evidence.request.data
-    params = data.get("params")
+    data = _message(evidence.request)
+    params = None if data is None else data.get("params")
     task = params.get("taskId") if isinstance(params, dict) else None
-    task = task if isinstance(task, str) else ""
-    method = data.get("method")
-    method = method if isinstance(method, str) else ""
+    method = None if data is None else data.get("method")
+    if (data is None or evidence.request.kind != "cancellation_request_observed"
+            or not _request(data) or not _nonempty_text(task) or not _nonempty_text(method)):
+        unknown = _result(NOT_ESTABLISHED, "malformed_cancellation_request")
+        return CancellationResult(unknown, unknown, tuple((name, unknown) for name in OPERANDS),
+                                  unknown, unknown)
     policy = evaluate_authority(AuthorityEvidence(
         evidence.policy, b"fixture-ack-kept-separate", requester=profile.client,
         method=method, task=task, scope=profile.scope, instant=profile.instant,
@@ -217,7 +261,11 @@ def cancellation(profile: Trust, evidence: Cancellation) -> CancellationResult:
               "scope": profile.scope, "instant": profile.instant}
     supplied: dict[str, Witness | None] = {}
     repeated = set()
+    unexpected = False
     for name, witness in evidence.bindings:
+        if name not in OPERANDS:
+            unexpected = True
+            continue
         if name in supplied:
             repeated.add(name)
         supplied[name] = witness
@@ -240,8 +288,9 @@ def cancellation(profile: Trust, evidence: Cancellation) -> CancellationResult:
     # independently supported relation E, exposing the composite prerequisite.
     context = _subject(profile, "CAN-02", evidence.request, evidence.joint)
     commitments = None if context is None else context.get("bindings")
-    applicable = (context is not None and context.get("evaluation") == profile.evaluation
-                  and isinstance(commitments, dict))
+    applicable = (not unexpected and context is not None
+                  and context.get("evaluation") == profile.evaluation
+                  and isinstance(commitments, dict) and set(commitments) == set(OPERANDS))
     for name in OPERANDS:
         witness = supplied.get(name)
         body = None
@@ -256,8 +305,8 @@ def cancellation(profile: Trust, evidence: Cancellation) -> CancellationResult:
         contexts = None if body is None else body.get("evaluations")
         start = None if body is None else body.get("valid_from")
         end = None if body is None else body.get("valid_until")
-        if (not isinstance(contexts, list) or profile.evaluation not in contexts
-                or type(start) is not int or type(end) is not int
+        if (not isinstance(contexts, list) or not all(_nonempty_text(item) for item in contexts)
+                or profile.evaluation not in contexts or type(start) is not int or type(end) is not int
                 or not start <= profile.instant <= end):
             applicable = False
     joint = _result(ESTABLISHED if applicable else NOT_ESTABLISHED,
