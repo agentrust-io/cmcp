@@ -177,9 +177,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and joined with `+`; `null` when no policy matched (a default deny), as the
   audit schema describes. An `advisory_deny` that only egress policy would have
   made names the egress policies, not the ingress permit; when both phases would
-  have denied, both. A deny on a Cedar evaluation error, which no policy
-  decided, records the error, escaped the same way. Denies that come from no
-  policy (a revoked signing key) keep their reason. Policy annotations are read
+  have denied, both. A deny on a Cedar evaluation error records the error,
+  escaped the same way, beside any policy that decided (a forbid that
+  matched). Denies that come from no policy (a revoked signing key) keep their
+  reason. Policy annotations are read
   with Cedar's own parser: a valueless annotation (`@advisory`) no longer drops
   the annotations written before it, so that policy's `@id` names it and its
   deny advice is returned.
@@ -296,10 +297,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serve calls (was 503) now return HTTP 200 with `result.isError: true`, a
   short text such as `Refused by policy`, and `error_code`, `call_id`,
   `audit_entry_hash`, `advice` and `receipt` under `result._cmcp`, where a
-  successful call carries its metadata. An unknown tool (`TOOL_NOT_IN_CATALOG`,
+  successful call carries its metadata, and the same under
+  `result._meta["io.agentrust/cmcp"]`, where MCP SDK clients keep them (the
+  Python SDK 2.x drops `_cmcp`). An unknown tool (`TOOL_NOT_IN_CATALOG`,
   code `-32602`), invalid params and an internal fault (`TEE_FAULT`, code
   `-32603`) stay JSON-RPC errors, sent with HTTP 200. Clients that read
-  `error.data` from a deny read `result._cmcp` instead. See
+  `error.data` from a deny read `result._cmcp` (raw clients) or
+  `result._meta["io.agentrust/cmcp"]` (MCP SDK clients) instead. See
   `docs/spec/error-codes.md`. `KILL_SWITCH_TRIPPED` is now in the registry.
 - **Breaking:** a refusal the agent can act on now carries its own registered
   code: `RESPONSE_SIZE_EXCEEDED` (was `POLICY_DENY`), `ATTESTATION_STALE`, and
@@ -312,10 +316,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catalog is no longer reported as an unknown tool.
   The registry now says which codes are sent, which are recorded in the audit
   chain only, and which are reserved.
-- The MCP endpoint answers `ping`, and an unknown method is a JSON-RPC error
-  (`-32601`) with HTTP 200 instead of HTTP 404. MCP clients raise a non-2xx
-  status as a transport error: the TypeScript SDK failed `ping` and reported an
-  unsupported method as a `StreamableHTTPError` rather than "Method not found".
+- **Breaking:** the MCP endpoint answers `ping`, and an unknown method is a
+  JSON-RPC error (`-32601`) with HTTP 200 instead of HTTP 404. MCP clients
+  raise a non-2xx status as a transport error: the TypeScript SDK failed `ping`
+  and reported an unsupported method as a `StreamableHTTPError` rather than
+  "Method not found".
 - **Breaking:** an Agent Manifest binding now requires issuer key
   authorization (Agent Manifest spec §5.3.3). The trust anchor at
   `agent_manifest.trust_anchor_path` carries an `issuers` list of SPIFFE URIs
