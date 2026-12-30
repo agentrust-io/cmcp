@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import anyio
+import httpx
 import pytest
 import uvicorn
 from mcp import ClientSession, StdioServerParameters
@@ -26,7 +27,7 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 from mcp.shared import exceptions as mcp_exceptions
 from tests.unit.test_mcp_proxy import _make_evaluator, _make_proxy
 
-from cmcp_runtime.mcp.server import MCPServer
+from cmcp_runtime.mcp.server import CMCP_META_KEY, MCPServer
 
 # MCPError in the 2.x SDK, McpError in 1.x; cMCP supports both.
 MCPError: Any = getattr(mcp_exceptions, "MCPError", None) or mcp_exceptions.McpError
@@ -39,29 +40,43 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-@pytest.fixture
-def gateway() -> Iterator[str]:
-    """A real gateway whose policy denies every call to the one catalogued tool."""
-    proxy, _, _ = _make_proxy(evaluator=_make_evaluator(allow=False))
-    proxy._catalog.entries["test.tool"].approved_definition.input_schema = {"type": "object"}
+def _serve(app: Any) -> Iterator[str]:
+    """Serve *app* on a free local port; yields its base URL."""
     port = _free_port()
-    server = uvicorn.Server(uvicorn.Config(
-        MCPServer(proxy=proxy, bearer_token=TOKEN).app, host="127.0.0.1", port=port,
-        log_level="error",
-    ))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
     while not server.started and time.monotonic() < deadline:
         time.sleep(0.01)
     assert server.started
-    yield f"http://127.0.0.1:{port}/mcp"
+    yield f"http://127.0.0.1:{port}"
     server.should_exit = True
     thread.join(timeout=10)
 
 
-async def _over_http(url: str, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
-    client = create_mcp_http_client(headers={"Authorization": f"Bearer {TOKEN}"})
+def _gateway(allow: bool) -> Iterator[str]:
+    """A real gateway whose policy allows or denies every call to the one catalogued tool."""
+    proxy, _, _ = _make_proxy(evaluator=_make_evaluator(allow=allow))
+    proxy._catalog.entries["test.tool"].approved_definition.input_schema = {"type": "object"}
+    for base in _serve(MCPServer(proxy=proxy, bearer_token=TOKEN).app):
+        yield base + "/mcp"
+
+
+@pytest.fixture
+def gateway() -> Iterator[str]:
+    yield from _gateway(allow=False)
+
+
+@pytest.fixture
+def allowing_gateway() -> Iterator[str]:
+    yield from _gateway(allow=True)
+
+
+async def _over_http(
+    url: str, calls: list[tuple[str, dict[str, Any]]], token: str = TOKEN
+) -> list[Any]:
+    client = create_mcp_http_client(headers={"Authorization": f"Bearer {token}"})
     out: list[Any] = []
     async with (
         client,
@@ -133,3 +148,46 @@ async def test_ping_and_an_unsupported_method_leave_the_session_usable(gateway: 
         assert caught.value.error.code == -32601
         result = await session.call_tool("test.tool", {})
     assert result.model_dump(by_alias=True)["isError"] is True  # same session, still working
+
+
+def _cmcp(result: Any) -> dict[str, Any]:
+    """The gateway's details as an MCP SDK client sees them: under _meta. The
+    Python SDK 2.x drops unknown result members, so _cmcp never reaches it."""
+    meta: dict[str, Any] = result.model_dump(by_alias=True)["_meta"][CMCP_META_KEY]
+    return meta
+
+
+@pytest.mark.asyncio
+async def test_a_refusals_details_reach_an_sdk_client(gateway: str) -> None:
+    [result] = await _over_http(gateway, [("test.tool", {})])
+    meta = _cmcp(result)
+    assert meta["error_code"] == "POLICY_DENY"
+    assert isinstance(meta["call_id"], str) and isinstance(meta["audit_entry_hash"], str)
+
+
+@pytest.mark.asyncio
+async def test_a_successful_calls_details_reach_an_sdk_client(allowing_gateway: str) -> None:
+    [result] = await _over_http(allowing_gateway, [("test.tool", {})])
+    assert result.model_dump(by_alias=True)["isError"] is False
+    meta = _cmcp(result)
+    assert isinstance(meta["call_id"], str) and isinstance(meta["audit_entry_hash"], str)
+    assert "error_code" not in meta
+
+
+@pytest.mark.asyncio
+async def test_a_kill_switch_receipt_reaches_an_sdk_client(tmp_path: Any) -> None:
+    from tests.unit.test_kill_switch_durable import _AGENT_ID, _BEARER_TOKEN, _ctx, _operator
+
+    from cmcp_runtime.cli import build_server
+    from cmcp_runtime.kill_switch import KillSwitchBlockStore
+
+    for base in _serve(build_server(_ctx(KillSwitchBlockStore(tmp_path / "audit.db"))).app):
+        async with httpx.AsyncClient() as http:
+            tripped = await http.post(f"{base}/kill-switch/trip", headers=_operator(), json={
+                "reason": "test", "authorized_by": "oncall"})
+        assert tripped.status_code == 200, tripped.text
+        [result] = await _over_http(f"{base}/mcp", [("any.tool", {})], token=_BEARER_TOKEN)
+    assert result.model_dump(by_alias=True)["isError"] is True
+    meta = _cmcp(result)
+    assert meta["error_code"] == "KILL_SWITCH_TRIPPED" and meta["agent_id"] == _AGENT_ID
+    assert isinstance(meta["call_id"], str) and isinstance(meta["receipt"], dict)

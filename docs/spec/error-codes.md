@@ -8,7 +8,7 @@ This is the normative registry for all error codes used across the cMCP Runtime.
 
 MCP separates two kinds of failure, and cMCP follows it. Both are sent with HTTP 200, because MCP clients treat any other status on the MCP endpoint as a broken connection.
 
-- **The call was refused or failed** (policy deny, the kill switch, a response refused after inspection, an upstream failure, a gateway that cannot serve calls): a tool execution error. The result has `isError: true` and a short text for the model, such as `Refused by policy`; the internal reason is never included (INJECT-003). The `error_code`, `call_id`, `audit_entry_hash`, and any `advice` or `receipt` are under `result._cmcp`, where a successful call carries its metadata.
+- **The call was refused or failed** (policy deny, the kill switch, a response refused after inspection, an upstream failure, a gateway that cannot serve calls): a tool execution error. The result has `isError: true` and a short text for the model, such as `Refused by policy`; the internal reason is never included (INJECT-003). The `error_code`, `call_id`, `audit_entry_hash`, and any `advice` or `receipt` are under `result._cmcp`, where a successful call carries its metadata, and the same under `result._meta["io.agentrust/cmcp"]`, where MCP SDK clients keep them (the Python SDK 2.x drops `_cmcp`).
 - **The request itself was wrong** (an unknown tool, invalid params) or the gateway faulted: a JSON-RPC error, `-32602` or `-32603`, with the `error_code` in `error.data`.
 
 In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes. What each refusal carries:

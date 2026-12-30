@@ -228,22 +228,31 @@ _UPSTREAM_CODES = frozenset({"UPSTREAM_UNAVAILABLE", "UPSTREAM_TOOL_ERROR"})
 _NOT_IN_CATALOG = re.compile(r"Tool '.*' not in attested catalog", re.DOTALL)
 
 
+#: The key of the gateway's details in a tools/call result's ``_meta`` (MCP's
+#: reverse-DNS form), where MCP SDK clients keep them: the Python SDK 2.x drops
+#: unknown result members such as ``_cmcp``.
+CMCP_META_KEY = "io.agentrust/cmcp"
+
+
+def _with_cmcp_meta(result: dict[str, Any], cmcp_meta: dict[str, Any]) -> dict[str, Any]:
+    """A tools/call result with the gateway's details, both under ``_cmcp`` (for
+    raw clients, as before) and under ``_meta`` (for MCP SDK clients)."""
+    return {**result, "_cmcp": cmcp_meta, "_meta": {CMCP_META_KEY: cmcp_meta}}
+
+
 def _tool_refusal(rpc_id: Any, text: str, cmcp_meta: dict[str, Any]) -> JSONResponse:
     """A tools/call the gateway refused or that failed, as an MCP tool execution error.
 
     MCP reports a refused or failed call as a result with ``isError`` (HTTP 200),
     so the client hands it to the model, which can try another way. A non-2xx
     status would read to MCP clients as a broken transport instead. The details
-    are under ``_cmcp``, where a successful call carries them too.
+    are where a successful call carries them (_with_cmcp_meta).
     """
     return JSONResponse({
         "jsonrpc": "2.0",
         "id": rpc_id,
-        "result": {
-            "content": [{"type": "text", "text": text}],
-            "isError": True,
-            "_cmcp": cmcp_meta,
-        },
+        "result": _with_cmcp_meta(
+            {"content": [{"type": "text", "text": text}], "isError": True}, cmcp_meta),
     })
 
 
@@ -994,12 +1003,11 @@ class MCPServer:
         return JSONResponse({
             "jsonrpc": "2.0",
             "id": rpc_id,
-            "result": {
+            "result": _with_cmcp_meta({
                 "content": [{"type": "text", "text": str(result.response)}],
                 # The tool's own failure reaches the agent as MCP reports it.
                 **({"isError": True} if result.upstream_is_error is True else {}),
-                "_cmcp": cmcp_meta,
-            },
+            }, cmcp_meta),
         })
 
     async def _observe_for_kill_switch(self, call_id: str) -> None:

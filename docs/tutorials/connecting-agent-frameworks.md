@@ -103,6 +103,8 @@ Every allowed tool call returns a normal MCP `result`, plus an extra `_cmcp` blo
 
 When `would_have_denied` is `true`, there may also be an `advice` field holding notes from the rule that matched.
 
+The same block is also under `result._meta["io.agentrust/cmcp"]`, MCP's place for metadata. Read it there when you call the gateway through an MCP SDK, which may drop `_cmcp` (the Python SDK 2.x does).
+
 ### Pass `workflow_id` from your agent
 
 Set `_cmcp.workflow_id` in the request `params` to label tool calls as part of one named agent run:
