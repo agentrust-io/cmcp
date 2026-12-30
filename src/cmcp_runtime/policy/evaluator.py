@@ -245,16 +245,14 @@ class PolicyEvaluator:
         result = self._backend.evaluate(context)
         allowed_by_cedar = result.allowed
         evaluation_ms = result.evaluation_ms or 0.0
-        # The policies that decided, not the engine's summary. A fail-closed
-        # deny on an evaluation error was decided by no policy: there the error
-        # itself is the record of why, escaped like a name, since it may be
-        # joined with the egress policies' names.
+        # The policies that decided, not the engine's summary. An evaluation
+        # error is recorded beside them, escaped like a name: alone on a
+        # fail-closed deny, which no policy decided; beside a forbid that
+        # matched, it says the evaluation was incomplete.
+        rule = self._rule_for(tuple(getattr(result, "policy_ids", ())))
         reason = result.reason
-        rule = (
-            (rule_name(reason) if isinstance(reason, str) else reason)
-            if getattr(result, "error", None)
-            else self._rule_for(tuple(getattr(result, "policy_ids", ())))
-        )
+        if getattr(result, "error", None) and isinstance(reason, str):
+            rule = joined_rules(rule, rule_name(reason))
 
         # Apply enforcement mode
         if allowed_by_cedar:

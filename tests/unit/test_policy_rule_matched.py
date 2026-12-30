@@ -250,3 +250,75 @@ async def test_an_evaluation_error_joined_with_egress_policies_stays_one_part():
     error, egress = entry.policy_rule_matched.split("+")
     assert error.startswith("Cedar evaluation error:") and "`a%2Bb`" in error
     assert egress == "egress-stop"
+
+
+def test_a_forbid_that_matched_beside_an_evaluation_error_is_recorded_with_it():
+    """Cedar skips a policy whose condition errors and decides on the rest: the
+    forbid that matched decided the deny, and the error says the evaluation was
+    incomplete. Both are recorded, the error escaped like a name."""
+    policy = (
+        '@id("no-wipe")\nforbid (principal, action == Action::"Wipe", resource);\n\n'
+        '@id("needs-flag")\npermit (principal, action, resource) when { context["a+b"] == 1 };\n'
+    )
+    for mode in (EnforcementMode.ADVISORY, EnforcementMode.ENFORCING):
+        evaluator = PolicyEvaluator(_bundle(policy), _make_config(mode))
+        context = {**CONTEXT, "tool_name": "wipe"}
+        if mode is EnforcementMode.ENFORCING:
+            with pytest.raises(PolicyDeny) as caught:
+                evaluator.evaluate(context)
+            rule = caught.value.rule
+        else:
+            rule = evaluator.evaluate(context).rule_matched
+        error, forbid = rule.split("+")
+        assert error.startswith("Cedar evaluation error:") and "`a%2Bb`" in error
+        assert forbid == "no-wipe"
+
+
+def _bundle_dir(tmp_path, files: dict[str, str]):
+    import json
+
+    from tests.unit.test_policy_bundle import MANIFEST, SCHEMA
+
+    (tmp_path / "manifest.json").write_text(json.dumps(MANIFEST))
+    (tmp_path / "schema.cedarschema").write_text(SCHEMA)
+    for name, text in files.items():
+        (tmp_path / name).write_text(text)
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("files, clash", [
+    ({"a.cedar": '@id("lookup")\n' + LOOKUP, "b.cedar": '@id("lookup")\n' + LOOKUP},
+     "'lookup' names policy0, policy1"),
+    # Positions run across the files in name order: b.cedar's policy is policy1.
+    ({"a.cedar": '@id("policy1")\n' + LOOKUP, "b.cedar": LOOKUP},
+     "'policy1' names policy0, policy1"),
+], ids=["one-id-in-two-files", "id-is-a-position-in-another-file"])
+def test_a_clash_across_two_files_is_refused_at_load_and_by_validate_bundle(files, clash, tmp_path):
+    import re
+
+    from click.testing import CliRunner
+
+    from cmcp_runtime.cli import main
+    from cmcp_runtime.errors import ConfigError
+    from cmcp_runtime.policy.bundle import load_policy_bundle
+
+    path = _bundle_dir(tmp_path, files)
+    with pytest.raises(ConfigError, match=re.escape(clash)):
+        load_policy_bundle(path)
+    result = CliRunner().invoke(
+        main, ["validate-bundle", "--bundle-path", path, "--expected-hash", "sha256:" + "0" * 64])
+    assert result.exit_code == 1
+    assert "Bundle load error" in result.output and clash in result.output
+
+
+def test_validate_bundle_accepts_distinct_names_across_two_files(tmp_path):
+    from click.testing import CliRunner
+
+    from cmcp_runtime.cli import main
+    from cmcp_runtime.policy.bundle import load_policy_bundle
+
+    path = _bundle_dir(tmp_path, {"a.cedar": '@id("lookup")\n' + LOOKUP,
+                                  "b.cedar": '@id("lookup-too")\n' + LOOKUP})
+    result = CliRunner().invoke(main, ["validate-bundle", "--bundle-path", path,
+                                       "--expected-hash", load_policy_bundle(path).bundle_hash])
+    assert result.exit_code == 0, result.output
