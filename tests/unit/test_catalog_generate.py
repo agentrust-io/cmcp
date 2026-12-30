@@ -4,6 +4,7 @@ HTTP, HTTPS with a test CA, and stdio."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import pathlib
 import ssl
@@ -14,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from cmcp_runtime.catalog.generate import (
@@ -718,6 +720,66 @@ async def test_check_reports_no_new_tool_approved_under_the_servers_other_identi
             entry["server"]["next_tls_fingerprints"] = [tls["key_pin"]]
     [found] = await check(entries)
     assert found.change == "rotated" and found.detail.startswith(f"{url} (for weather.get) ")
+
+
+ARGV_SERVER = STDIO_SERVER.replace(
+    "\nfor line in sys.stdin:\n",
+    # ["x y"] serves files.extra; ["x", "y"] serves files.read and files.extra.
+    "\nEXTRA = dict(TOOLS[0], name='files.extra')\n"
+    "TOOLS = [EXTRA] if sys.argv[1:] == ['x y'] else TOOLS + [EXTRA]\n"
+    "for line in sys.stdin:\n",
+)
+assert ARGV_SERVER != STDIO_SERVER
+
+
+@pytest.fixture
+def two_argv_servers(tmp_path):
+    """Two stdio servers whose command lines join to the same text, one argument
+    "x y" against two, "x" and "y". files.read is approved for the second, and
+    files.extra for the first; the second now advertises files.extra too."""
+    script = tmp_path / "argv_server.py"
+    script.write_text(ARGV_SERVER, encoding="utf-8")
+    one = dataclasses.replace(_stdio(str(script)), args=(str(script), "x y"))
+    two = dataclasses.replace(_stdio(str(script)), args=(str(script), "x", "y"))
+    assert " ".join(one.args) == " ".join(two.args)  # the same text, joined
+    return one, two
+
+
+def _excluding_extra(spec: ServerSpec) -> ServerSpec:
+    return dataclasses.replace(spec, exclude=frozenset({"files.extra"}))
+
+
+async def test_check_reports_a_new_tool_of_a_server_whose_command_line_reads_like_anothers(
+        two_argv_servers):
+    one, two = two_argv_servers
+    [extra] = await _generate(one)
+    [read] = await _generate(_excluding_extra(two))
+    assert extra["tool_name"] == "files.extra" and read["tool_name"] == "files.read"
+    [found] = await check([extra, read])
+    assert (found.change, found.tool_name, found.detail) == ("new", "files.extra", two.label)
+
+
+async def test_an_exclusion_applies_only_to_the_server_it_is_written_for(two_argv_servers):
+    one, two = two_argv_servers
+    entries = [*await _generate(one), *await _generate(_excluding_extra(two))]
+    assert await check(entries, [one, _excluding_extra(two)]) == []
+    [found] = await check(entries, [_excluding_extra(one), two])
+    assert (found.change, found.tool_name, found.detail) == ("new", "files.extra", two.label)
+
+
+def _command_servers_file(path: pathlib.Path, *argvs: list[str]) -> pathlib.Path:
+    path.write_text(yaml.safe_dump({"servers": [
+        {"name": f"Files {i}", "command": "mcp-files", "args": args,
+         "compliance_domain": "internal", "sensitivity_level": "public", "requires_baa": False}
+        for i, args in enumerate(argvs)]}))
+    return path
+
+
+def test_a_servers_file_may_list_servers_whose_command_lines_read_alike(tmp_path):
+    one, two = load_servers_file(_command_servers_file(tmp_path / "s.yaml", ["x y"], ["x", "y"]))
+    assert (one.label, two.label) == ("mcp-files 'x y'", "mcp-files x y")
+    with pytest.raises(CatalogGenerationError, match="listed twice"):
+        load_servers_file(_command_servers_file(tmp_path / "s.yaml", ["x", "y"], ["x", "y"]))
 
 
 async def test_check_reports_a_legacy_pin_and_still_compares_tools(tls_server, tls):

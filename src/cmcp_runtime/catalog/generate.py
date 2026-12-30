@@ -42,6 +42,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import socket
 import ssl
 import tempfile
@@ -119,7 +120,16 @@ class ServerSpec:
 
     @property
     def label(self) -> str:
-        return self.url or " ".join((self.command or "", *self.args)).strip()
+        """The server as shown: its URL, or its command line quoted as a shell
+        would read it, so ``["a", "b c"]`` and ``["a", "b", "c"]`` read apart."""
+        return self.url or shlex.join((self.command or "", *self.args))
+
+    @property
+    def endpoint(self) -> tuple[Any, ...]:
+        """The server itself, whatever it is pinned with: its URL, or its command
+        and argument list."""
+        return (self.transport, self.url) if self.url else (
+            self.transport, self.command, self.args)
 
 
 @dataclass
@@ -156,8 +166,8 @@ def load_servers_file(
     specs = [_server_spec(i, s, levels, domains) for i, s in enumerate(raw["servers"])]
     if not specs:
         raise CatalogGenerationError("the servers file lists no servers")
-    labels = [s.label for s in specs]
-    if len(set(labels)) != len(labels):
+    endpoints = [s.endpoint for s in specs]
+    if len(set(endpoints)) != len(endpoints):
         raise CatalogGenerationError("a server is listed twice")
     return specs
 
@@ -643,28 +653,30 @@ async def check(
 
     Entries are grouped by the identity the gateway enforces for each of them
     (_identity), not by server: two entries for one server with different pins
-    are each asked with their own, as the gateway connects for each.
+    are each asked with their own, as the gateway connects for each. Whether a
+    tool is new, or excluded, is judged per server (ServerSpec.endpoint), across
+    its pins.
     """
     catalog = catalog_from_entries(
         entries,
         extra_sensitivity_levels=extra_sensitivity_levels,
         extra_compliance_domains=extra_compliance_domains,
     )
-    excluded = {spec.label: spec.exclude for spec in specs or []}
+    excluded = {spec.endpoint: spec.exclude for spec in specs or []}
     by_identity: dict[tuple[Any, ...], tuple[ServerSpec, list[dict[str, Any]]]] = {}
-    approved_at: dict[str, set[str]] = {}
+    approved_at: dict[tuple[Any, ...], set[str]] = {}
     for entry in entries:
         spec = _spec_from_entry(entry)
         by_identity.setdefault(_identity(spec), (spec, []))[1].append(entry)
-        approved_at.setdefault(spec.label, set()).add(entry["tool_name"])
-    identities = Counter(spec.label for spec, _ in by_identity.values())
+        approved_at.setdefault(spec.endpoint, set()).add(entry["tool_name"])
+    identities = Counter(spec.endpoint for spec, _ in by_identity.values())
     differences: list[Difference] = []
-    reported_new: set[tuple[str, str]] = set()
+    reported_new: set[tuple[tuple[Any, ...], str]] = set()
     for spec, approved in sorted(
             by_identity.values(), key=lambda g: (g[0].label, min(e["tool_name"] for e in g[1]))):
-        label = spec.label
+        label, endpoint = spec.label, spec.endpoint
         # A server pinned more than one way: say which entries each finding is about.
-        of = "" if identities[label] == 1 else (
+        of = "" if identities[endpoint] == 1 else (
             " (for " + ", ".join(sorted(e["tool_name"] for e in approved)) + ")")
         try:
             observed = await observe(spec)
@@ -697,9 +709,10 @@ async def check(
                     tool):
                 differences.append(Difference(entry["tool_name"], "changed", label))
         for name in sorted(str(n) for n in advertised):
-            if (_catalogable(name) and name not in approved_at[label]
-                    and name not in excluded.get(label, ()) and (label, name) not in reported_new):
-                reported_new.add((label, name))
+            if (_catalogable(name) and name not in approved_at[endpoint]
+                    and name not in excluded.get(endpoint, ())
+                    and (endpoint, name) not in reported_new):
+                reported_new.add((endpoint, name))
                 differences.append(Difference(name, "new", label))
     return differences
 
