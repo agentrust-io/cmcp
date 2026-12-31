@@ -274,6 +274,54 @@ def test_a_forbid_that_matched_beside_an_evaluation_error_is_recorded_with_it():
         assert forbid == "no-wipe"
 
 
+def test_an_evaluation_error_alone_and_beside_a_forbid_are_recorded_apart():
+    """The same erroring condition, with and without a forbid that matched: the
+    error alone (a fail-closed deny no policy decided), then the error and the
+    forbid. No policy can be named like the error (the next test), so the two
+    records never read alike."""
+    erroring = '@id("needs-flag")\npermit (principal, action, resource) when { context["a+b"] == 1 };\n'
+    forbid = '\n@id("no-wipe")\nforbid (principal, action == Action::"Wipe", resource);\n'
+    context = {**CONTEXT, "tool_name": "wipe"}
+    rules = []
+    for policy in (erroring, erroring + forbid):  # the erroring policy is policy0 in both
+        with pytest.raises(PolicyDeny) as caught:
+            PolicyEvaluator(_bundle(policy), _make_config()).evaluate(context)
+        rules.append(caught.value.rule)
+    alone, beside = rules
+    assert alone.startswith("Cedar evaluation error:") and "+" not in alone
+    assert beside == alone + "+no-wipe"
+
+
+@pytest.mark.parametrize("name", ["Cedar evaluation error:", "Cedar evaluation error: no attribute `a+b`"])
+def test_a_policy_named_like_an_evaluation_error_is_refused(name, tmp_path):
+    """Such a policy, matching beside an error with the same text, would be
+    recorded exactly as the error alone."""
+    import re
+
+    from click.testing import CliRunner
+
+    from cmcp_runtime.cli import main
+    from cmcp_runtime.errors import ConfigError
+    from cmcp_runtime.policy.bundle import load_policy_bundle
+
+    policy = f'@id("{name}")\n' + LOOKUP
+    refusal = re.escape(f"{name!r} starts with 'Cedar evaluation error:'")
+    with pytest.raises(ConfigError, match=refusal):
+        PolicyEvaluator(_bundle(policy), _make_config())
+    path = _bundle_dir(tmp_path, {"policies.cedar": policy})
+    with pytest.raises(ConfigError, match=refusal):
+        load_policy_bundle(path)
+    result = CliRunner().invoke(
+        main, ["validate-bundle", "--bundle-path", path, "--expected-hash", "sha256:" + "0" * 64])
+    assert result.exit_code == 1 and "reserves for evaluation errors" in result.output
+
+
+def test_a_policy_merely_mentioning_evaluation_errors_is_accepted():
+    policy = '@id("Cedar evaluation errors are denied")\n' + LOOKUP
+    rule = PolicyEvaluator(_bundle(policy), _make_config()).evaluate(CONTEXT).rule_matched
+    assert rule == "Cedar evaluation errors are denied"
+
+
 def _bundle_dir(tmp_path, files: dict[str, str]):
     import json
 

@@ -23,6 +23,7 @@ from typing import Any
 import cedarpy
 
 from cmcp_runtime.errors import ConfigError
+from cmcp_runtime.policy.cedar import EVALUATION_ERROR
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,9 @@ def policy_names(policy_text: str) -> dict[str, str]:
 
     Raises ConfigError when two policies would have one name, an ``@id`` used
     twice or equal to the implicit id of a policy without one, since the record
-    could then not say which of them decided. Text Cedar cannot parse has no
+    could then not say which of them decided; and when an ``@id`` starts as an
+    evaluation error does (cedar.EVALUATION_ERROR), since the record could then
+    not tell that policy from the error. Text Cedar cannot parse has no
     names, as it has no annotations.
     """
     try:
@@ -86,5 +89,11 @@ def policy_names(policy_text: str) -> dict[str, str]:
             + "; ".join(f"{name!r} names {', '.join(sorted(ids, key=lambda i: (len(i), i)))}" for name, ids in clashes)
             + " (policyN is the Nth policy, from 0, across the bundle's .cedar files in "
             "name order); give each a distinct @id"
+        )
+    reserved = sorted(name for name in names.values() if name.startswith(EVALUATION_ERROR))
+    if reserved:
+        raise ConfigError(
+            f"Cedar policy @id {', '.join(map(repr, reserved))} starts with {EVALUATION_ERROR!r}, "
+            "which policy_rule_matched reserves for evaluation errors; rename it"
         )
     return names
