@@ -187,9 +187,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a policy bundle in which two policies would share a name in
   `policy_rule_matched`, an `@id` used twice or equal to the positional id of a
   policy without one, is refused at load, since the audit could not say which
-  of them decided. At startup the gateway does not start; on reload the bundle
-  in force is kept. `cmcp validate-bundle` reports it before deployment. Give
-  each policy a distinct `@id`.
+  of them decided; so is an `@id` that starts with `Cedar evaluation error:`,
+  which would read like an evaluation error recorded beside it. At startup the
+  gateway does not start; on reload the bundle in force is kept.
+  `cmcp validate-bundle` reports it before deployment. Give each policy a
+  distinct `@id`.
 
 - Defer sealed signing-key provisioning/unseal until all `run_startup` checks
   succeed (#782). A rejected policy, identity or store configuration no longer
@@ -305,6 +307,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error.data` from a deny read `result._cmcp` (raw clients) or
   `result._meta["io.agentrust/cmcp"]` (MCP SDK clients) instead. See
   `docs/spec/error-codes.md`. `KILL_SWITCH_TRIPPED` is now in the registry.
+  A permitted call whose tool ran and reported its own failure
+  (`isError: true`) is not one of these: it reaches the caller as the tool
+  reported it, with no `error_code`, so a tool error with no `error_code` is
+  the tool's failure and one with a code is the gateway's refusal or a failure
+  it reports.
 - **Breaking:** a refusal the agent can act on now carries its own registered
   code: `RESPONSE_SIZE_EXCEEDED` (was `POLICY_DENY`), `ATTESTATION_STALE`, and
   `CATALOG_DRIFT_DETECTED` (was the unregistered `CATALOG_DRIFT`). An upstream
