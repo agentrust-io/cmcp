@@ -188,8 +188,9 @@ def call_tool(tool_name: str, arguments: dict, workflow_id: str | None = None) -
 
     result = data["result"]
     cmcp_meta = result.get("_cmcp", {})
-    if result.get("isError"):  # refused by policy, or the tool's server failed
-        raise RuntimeError(f"{cmcp_meta.get('error_code')}: {result['content'][0]['text']}")
+    if result.get("isError"):  # refused or failed; no error_code: the tool's own failure
+        reason = cmcp_meta.get("error_code") or "tool failed"
+        raise RuntimeError(f"{reason}: {result['content'][0]['text']}")
     print(f"call_id={cmcp_meta.get('call_id')} latency={cmcp_meta.get('latency_us')}µs")
 
     return result
@@ -246,7 +247,8 @@ class CMCPTool(BaseTool):
             error_code = data["error"].get("data", {}).get("error_code", "UNKNOWN")
             raise RuntimeError(f"Tool denied: {error_code}")
         if data["result"].get("isError"):
-            raise RuntimeError(f"Tool denied: {data['result']['_cmcp'].get('error_code')}")
+            code = data["result"]["_cmcp"].get("error_code")  # none: the tool's own failure
+            raise RuntimeError(f"Tool denied: {code}" if code else "Tool failed")
 
         content = data["result"]["content"]
         return content[0]["text"] if content else ""

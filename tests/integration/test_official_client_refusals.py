@@ -175,6 +175,29 @@ async def test_a_successful_calls_details_reach_an_sdk_client(allowing_gateway: 
 
 
 @pytest.mark.asyncio
+async def test_a_tools_own_failure_reaches_an_sdk_client_without_an_error_code() -> None:
+    """A permitted call whose tool ran and reported failure (MCP isError) is a
+    tool error with no error_code: unlike a refusal (the test above), the
+    gateway did not stop it."""
+    proxy, _, _ = _make_proxy(evaluator=_make_evaluator(allow=True))
+    proxy._catalog.entries["test.tool"].approved_definition.input_schema = {"type": "object"}
+
+    async def forward(call_id: str, entry: Any, tool_name: str, arguments: dict[str, Any],
+                      finalization: Any = None) -> str:
+        # As the HTTP and stdio transports do for a result with isError: true.
+        finalization.upstream_is_error = arguments.get("fail", False)
+        return "the tool's own text"
+
+    proxy._forward_to_upstream = forward
+    for base in _serve(MCPServer(proxy=proxy, bearer_token=TOKEN).app):
+        failed, worked = await _over_http(base + "/mcp", [("test.tool", {"fail": True}), ("test.tool", {})])
+    for result, is_error in ((failed, True), (worked, False)):
+        assert result.model_dump(by_alias=True)["isError"] is is_error
+        meta = _cmcp(result)
+        assert "error_code" not in meta and isinstance(meta["call_id"], str)
+
+
+@pytest.mark.asyncio
 async def test_a_kill_switch_receipt_reaches_an_sdk_client(tmp_path: Any) -> None:
     from tests.unit.test_kill_switch_durable import _AGENT_ID, _BEARER_TOKEN, _ctx, _operator
 

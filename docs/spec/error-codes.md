@@ -11,6 +11,8 @@ MCP separates two kinds of failure, and cMCP follows it. Both are sent with HTTP
 - **The call was refused or failed** (policy deny, the kill switch, a response refused after inspection, an upstream failure, a gateway that cannot serve calls): a tool execution error. The result has `isError: true` and a short text for the model, such as `Refused by policy`; the internal reason is never included (INJECT-003). The `error_code`, `call_id`, `audit_entry_hash`, and any `advice` or `receipt` are under `result._cmcp`, where a successful call carries its metadata, and the same under `result._meta["io.agentrust/cmcp"]`, where MCP SDK clients keep them (the Python SDK 2.x drops `_cmcp`).
 - **The request itself was wrong** (an unknown tool, invalid params) or the gateway faulted: a JSON-RPC error, `-32602` or `-32603`, with the `error_code` in `error.data`.
 
+A permitted call whose tool ran and reported its own failure (its result had `isError: true`) is neither: the gateway did not stop it. It reaches the caller as the tool reported it, `isError: true` with the tool's own content, and its `_cmcp` / `_meta` carry no `error_code`, as for a successful call. A tool error with no `error_code` is therefore the tool's failure; one with an `error_code` is the gateway's refusal or a failure it reports.
+
 In the table, "200, tool error" and "200, JSON-RPC error" name these two shapes. What each refusal carries:
 
 | refused because | shape | carries |
@@ -47,7 +49,7 @@ Which code a refusal carries is deliberate. A refusal the agent can act on, and 
 | `CATALOG_TOOL_NAME_COLLISION` | 500 | FATAL | Two catalog entries register the same `tool_name` | [tool-identity.md](tool-identity.md) |
 | `CATALOG_DRIFT_DETECTED` | 200, tool error | ERROR | Upstream server changed a tool definition since catalog was sealed | [attestation.md §5](attestation.md) |
 | `UPSTREAM_UNAVAILABLE` | 200, tool error | WARN | The upstream MCP server could not be reached, so the call did not complete | [failure-modes.md](failure-modes.md) |
-| `UPSTREAM_TOOL_ERROR` | 200, tool error | WARN | The upstream MCP server answered the call with an error; also sent for any other upstream failure | [failure-modes.md](failure-modes.md) |
+| `UPSTREAM_TOOL_ERROR` | 200, tool error | WARN | The upstream MCP server answered the call with a JSON-RPC error; also sent for any other upstream failure. Not sent for a tool result with `isError: true`, which reaches the caller as the tool reported it, with no `error_code` | [failure-modes.md](failure-modes.md) |
 | `MCP_PARSE_FAILURE` | 400 | WARN | Incoming MCP JSON-RPC message failed to parse | [failure-modes.md FM-5](failure-modes.md) |
 | `MCP_INVALID_REQUEST` | 400 | WARN | Parsed JSON is not a valid JSON-RPC request shape | [failure-modes.md FM-5](failure-modes.md) |
 | `MCP_INVALID_PARAMS` | 200, JSON-RPC error -32602 | WARN | A `tools/call` whose `name` is not a string, whose `arguments` are not an object, or whose arguments exceed the depth, key-count or string-length caps | [failure-modes.md FM-5](failure-modes.md) |
