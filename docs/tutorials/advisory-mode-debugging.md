@@ -23,7 +23,7 @@ The `enforcement_mode` field in `cmcp-config.yaml` has three valid values:
 
 | Mode | What happens on a policy deny |
 |---|---|
-| `enforcing` | Call is blocked, HTTP 403 returned to the agent |
+| `enforcing` | Call is blocked, a `POLICY_DENY` tool error returned to the agent |
 | `advisory` | Call proceeds, `would_have_denied: true` set in `_cmcp` response |
 | `silent` | Policy is evaluated but nothing is logged or blocked |
 
@@ -197,7 +197,7 @@ attestation:
 cmcp validate-bundle --bundle-path ./policies/ --expected-hash sha256:<new-hash>
 ```
 
-4. Restart the gateway. From now on, a tool call that matches a `forbid` rule is blocked with HTTP 403.
+4. Restart the gateway. From now on, a tool call that matches a `forbid` rule is blocked with a `POLICY_DENY` tool error.
 
 ---
 

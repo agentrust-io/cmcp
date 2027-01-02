@@ -51,7 +51,7 @@ async def test_worker_completion_and_trip_are_separate_observations(tmp_path, mo
             assert completed.is_set() == finish_before_trip
             assert effect.exists() == finish_before_trip
             blocked = await client.post("/mcp", json=_tool_call_body("after-trip"), headers=_bearer())
-            assert blocked.status_code == 403
+            assert blocked.status_code == 200 and blocked.json()["result"]["isError"] is True
             # Deliberately release only after observing the trip response.
             release.set()
             await asyncio.wait_for(asyncio.shield(worker_future), 1)

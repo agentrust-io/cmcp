@@ -27,7 +27,7 @@ An agent can start asking for things it should not: because of a bug, a bad sett
 The kill switch handles this. cMCP keeps count of allowed and refused calls for each agent over the last few minutes, and checks the count after every call. Once enough calls have been made and the share refused passes your threshold, it stops the agent at the call that crossed the line:
 
 1. Closes the session at once, without waiting for the client, and signs its TRACE claim with `gateway.kill_switch_triggered: true` and `gateway.kill_switch.trigger: "deny_rate"`
-2. Refuses every later call, and every new session, from that agent identity with `KILL_SWITCH_TRIPPED (403)`, each refusal carrying a signed receipt
+2. Refuses every later tool call from that agent identity with a `KILL_SWITCH_TRIPPED` tool error (`isError: true`, the receipt in `_cmcp.receipt`), and every new session with `KILL_SWITCH_TRIPPED (403)`, each refusal carrying a signed receipt
 3. Appends a `break_glass_used` audit entry recording the trip and the call that caused it (`tripping_call_id`)
 
 When cMCP runs on protected hardware (SEV-SNP, TDX, Azure CVM, TPM), the key that signs the claim is named in the hardware's own signed report, so a checker can tie the claim, and every receipt signed by the same key, to the measured gateway without trusting the operator. In Level 0 (`CMCP_DEV_MODE`, software only) the same claim is signed by a software key and shows only that the gateway process signed it.
@@ -158,7 +158,7 @@ The check passes only when the claim's signature verifies, the receipt was signe
 
 ## What a tripped gateway does
 
-The session whose close tripped the switch still returns its signed claim. After that the gateway serves nothing: every `tools/call` is refused at once with `KILL_SWITCH_TRIPPED (403)`, session close and reset return `409`, and `GET /readyz` reports `not_ready` with a `kill_switch` check naming the blocked identity.
+The session whose close tripped the switch still returns its signed claim. After that the gateway serves nothing: every `tools/call` is refused at once with a `KILL_SWITCH_TRIPPED` tool error, session close and reset return `409`, and `GET /readyz` reports `not_ready` with a `kill_switch` check naming the blocked identity.
 
 The block is stored in the audit database (`audit_db_path`), so restarting the gateway does not lift it. A gateway that starts while its identity is blocked comes up, so the unblock endpoint is reachable, but serves no calls. The first entry after `session_start` in its audit chain is a `break_glass_used` entry with `reason: kill_switch_block_active_at_start`. If the audit database cannot be opened, the gateway does not start.
 
@@ -219,6 +219,6 @@ They do not show what the agent did outside the gateway. A tool the agent can re
 
 ## Summary
 
-You configured the rolling-window kill switch, ran a session that tripped the threshold, and verified that the TRACE claim carries `gateway.kill_switch_triggered: true` and the `kill_switch` block. Later calls and sessions from the stopped identity are refused with `KILL_SWITCH_TRIPPED (403)`, and each refusal carries a receipt that `verify_kill_switch_refusal` checks against the claim.
+You configured the rolling-window kill switch, ran a session that tripped the threshold, and verified that the TRACE claim carries `gateway.kill_switch_triggered: true` and the `kill_switch` block. Later calls from the stopped identity are refused with a `KILL_SWITCH_TRIPPED` tool error and later sessions with `KILL_SWITCH_TRIPPED (403)`, and each refusal carries a receipt that `verify_kill_switch_refusal` checks against the claim.
 
 Related tutorials: [TEE attestation](./tee-attestation.md) covers backing the TRACE claim that carries `kill_switch_triggered` with hardware, and [Verify a TRACE claim](./verifying-a-trace-claim.md) covers checking `kill_switch_triggered` as part of offline verification.

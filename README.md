@@ -151,7 +151,7 @@ from cmcp_runtime.config import TEEProvider
 
 | Mode | Behavior | Use case |
 |---|---|---|
-| `enforcing` | Policy denies return HTTP 403; call is not forwarded | Production |
+| `enforcing` | Policy denies return a `POLICY_DENY` tool error; call is not forwarded | Production |
 | `advisory` | Policy denies are logged; call proceeds | First deployment, policy tuning |
 | `silent` | Policy is evaluated but nothing is logged or blocked | Baselining |
 

@@ -1391,8 +1391,8 @@ async def test_a_sealed_gateway_answers_tool_calls_instead_of_hanging(server, mo
             5,
         )
 
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == -32000
+    assert response.status_code == 200  # a JSON-RPC internal error, not a transport failure
+    assert response.json()["error"]["code"] == -32603
 
 
 @pytest.mark.asyncio

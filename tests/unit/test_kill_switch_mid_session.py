@@ -72,8 +72,8 @@ async def test_session_is_sealed_at_the_call_that_trips_the_switch(tmp_path):
     async with _client(server) as client:
         for i in range(min_calls):
             resp = await client.post("/mcp", json=_tool_call_body(str(i)), headers=_bearer())
-            assert resp.status_code == 403
-            assert resp.json()["error"]["data"]["error_code"] == "POLICY_DENY"
+            assert resp.status_code == 200 and resp.json()["result"]["isError"] is True
+            assert resp.json()["result"]["_cmcp"]["error_code"] == "POLICY_DENY"
 
         # The client never closed the session, and it is closed anyway.
         claim = server._session_manager.get_trace_claim(sid)
@@ -91,8 +91,13 @@ async def test_session_is_sealed_at_the_call_that_trips_the_switch(tmp_path):
         after = await asyncio.wait_for(
             client.post("/mcp", json=_tool_call_body("after"), headers=_bearer()), 5
         )
-        assert after.status_code == 403
-        assert after.json()["error"]["data"]["error_code"] == "KILL_SWITCH_TRIPPED"
+        assert after.status_code == 200 and after.json()["result"]["isError"] is True
+        assert after.json()["result"]["_cmcp"]["error_code"] == "KILL_SWITCH_TRIPPED"
+        # The shape docs/spec/error-codes.md gives a kill-switch refusal: refused
+        # before it is audited, so a call_id and the receipt, no audit_entry_hash.
+        meta = after.json()["result"]["_cmcp"]
+        assert set(meta) == {"error_code", "agent_id", "call_id", "receipt"}
+        assert meta["agent_id"] == _AGENT_ID and isinstance(meta["call_id"], str)
 
 
 @pytest.mark.asyncio
@@ -162,7 +167,7 @@ async def test_operator_trip_stops_the_session_and_returns_its_claim(tmp_path):
         assert entry.detail["credential_verified"] == "operator_token"
 
         refused = await client.post("/mcp", json=_tool_call_body(), headers=_bearer())
-        assert refused.status_code == 403
+        assert refused.status_code == 200 and refused.json()["result"]["isError"] is True
         again = await client.post("/kill-switch/trip", json=_trip_body(), headers=_operator())
         assert again.status_code == 409
 
@@ -208,3 +213,29 @@ async def test_operator_trip_with_no_bound_identity_changes_nothing(tmp_path):
         assert resp.json()["error_code"] == "NO_AGENT_IDENTITY"
         assert server._session.session_id == sid
         assert server._session_manager.get_trace_claim(sid) is None
+
+
+def _nested(depth: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(depth):
+        value = {"a": value}
+    return value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params, said", [
+    ({"name": 5, "arguments": {}}, "name must be a string"),
+    ({"name": "x.y", "arguments": [1]}, "arguments must be an object"),
+    ({"name": "x.y", "arguments": _nested(200)}, "Invalid params"),
+])
+async def test_malformed_params_carry_their_code_and_no_call_id(tmp_path, params, said):
+    """docs/spec/error-codes.md: a JSON-RPC error carries its error_code in
+    error.data; malformed params are refused before a call exists."""
+    server = _server(tmp_path)
+    async with _client(server) as client:
+        body = {"jsonrpc": "2.0", "id": "p", "method": "tools/call", "params": params}
+        resp = await client.post("/mcp", json=body, headers=_bearer())
+    assert resp.status_code == 200
+    error = resp.json()["error"]
+    assert error["code"] == -32602 and said in error["message"]
+    assert error["data"] == {"error_code": "MCP_INVALID_PARAMS"}
