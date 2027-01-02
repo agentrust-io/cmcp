@@ -102,6 +102,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Gateway audit records now distinguish responses inspected successfully (`pass`)
+  from calls with no response inspection (`null`). The gateway runs the existing
+  catalog schema stage after scanning: schema refusal records `schema_violation`,
+  actual surplus removal in redact mode records `surplus_stripped`, and log-only
+  surplus and scanner sanitization record `pass`. Egress refusals and later faults
+  retain the completed inspection result. The existing schema-stage behavior
+  is reused without changing its validation rules. Audit field
+  names, vocabulary, historical entries and session-start `n/a` remain unchanged
+  (#764).
+
 - **Standard MCP clients could not connect.** `/mcp` answered the
   `notifications/initialized` notification with a 404 `Method not found`, which
   the official TypeScript SDK treats as a failed handshake. The four client
