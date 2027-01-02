@@ -58,8 +58,14 @@ class PolicyDeny(CMCPError):
         *,
         detail: str | None = None,
         advice: dict[str, str] | None = None,
+        rule: str | None = None,
+        from_cedar: bool = False,
     ) -> None:
         super().__init__(message, detail=detail)
+        # From a Cedar decision: the policies that decided it, as the audit's
+        # policy_rule_matched records them (None: no policy matched).
+        self.rule = rule
+        self.from_cedar = from_cedar
         # Annotations of the forbid policies that caused this deny - sourced
         # from the hash-pinned policy bundle, safe to reflect to the caller.
         self.advice: dict[str, str] = advice or {}

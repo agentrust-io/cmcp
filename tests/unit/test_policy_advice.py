@@ -126,3 +126,17 @@ def test_deny_without_annotations_has_empty_advice():
     with pytest.raises(PolicyDeny) as exc_info:
         evaluator.evaluate(_context("standard"))
     assert exc_info.value.advice == {}
+
+
+def test_parse_annotations_reads_every_form_cedar_accepts():
+    text = (
+        '@advisory @id("a\\nb") @note("say \\u{2014} \\"hi\\"")\n'
+        "forbid (principal, action, resource);\n"
+    )
+    assert parse_policy_annotations(text) == {
+        "policy0": {"advisory": "", "id": "a\nb", "note": 'say \u2014 "hi"'}}
+
+
+def test_parse_annotations_empty_for_text_cedar_rejects():
+    # The backend denies every call against such text; the evaluator must still build.
+    assert parse_policy_annotations('@id("x") permit (principal, action, resource)') == {}

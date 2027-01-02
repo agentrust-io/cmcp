@@ -19,6 +19,10 @@ from cmcp_runtime.policy.action_name import cedar_action_name
 
 logger = logging.getLogger(__name__)
 
+# How an evaluation error starts in a decision's reason, and so in
+# policy_rule_matched. No policy may be named with it (annotations.policy_names).
+EVALUATION_ERROR = "Cedar evaluation error:"
+
 
 @dataclass(frozen=True)
 class CedarDecision:
@@ -94,7 +98,7 @@ class CedarBackend:
             return CedarDecision(
                 allowed=allowed,
                 reason=(
-                    f"Cedar evaluation error: {'; '.join(errors)}"
+                    f"{EVALUATION_ERROR} {'; '.join(errors)}"
                     if errors
                     else f"Cedar (cedarpy): {'allowed' if allowed else 'denied'}"
                 ),
@@ -106,7 +110,7 @@ class CedarBackend:
             logger.error("Cedar evaluation failed: %s", exc)
             return CedarDecision(
                 allowed=False,
-                reason=f"Cedar evaluation error: {exc}",
+                reason=f"{EVALUATION_ERROR} {exc}",
                 evaluation_ms=(perf_counter() - started) * 1000,
                 error=str(exc),
             )
