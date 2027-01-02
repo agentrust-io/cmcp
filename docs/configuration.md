@@ -103,6 +103,13 @@ policy_reload_interval_seconds: 0
 | `seal_signing_key` | boolean | `false` | Keep one TRACE signing key across restarts, sealed by the TPM to the gateway digest ([attestation.md 4.2](spec/attestation.md)). Requires `provider: tpm` named explicitly and the `tpm` extra. A start whose digest has no sealed key refuses with `SEALED_KEY_DIGEST_MISMATCH`; reseal first with `cmcp key reseal`. |
 | `sealed_key_dir` | string | `sealed-key` | Directory for the sealed key store and its lock. Nothing in it is secret. Measured, like every other setting. A relative path is resolved against the gateway's working directory and the `cmcp key` commands resolve it against theirs, so use an absolute path. |
 
+`cmcp start --enforcement` changes the effective mode before startup measures and
+validates the gateway. `cmcp measure` and `cmcp key reseal`/`rotate` read the mode
+from YAML and do not accept that startup override. For a measured deployment or
+sealed signing key, set the final mode in YAML before measuring or administering
+the key, and update any approved measurement pin through the normal deployment
+process. Use the same YAML when starting the gateway.
+
 ### agent_manifest
 
 An Agent Manifest is a signed document that declares which agent this is and which policy and tool catalog it was approved with. Setting this block makes the gateway check that manifest before it accepts any session.
