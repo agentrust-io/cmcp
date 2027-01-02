@@ -38,7 +38,7 @@
         "tls_fingerprint": {
           "type": "string",
           "pattern": "^SHA256:[A-Za-z0-9+/=]{43,44}$",
-          "description": "Colon-separated SHA-256 TLS certificate fingerprint in OpenSSL format."
+          "description": "TLS pin: \"SHA256:\" + base64(SHA-256). With rotation_mode key-pinned it hashes the certificate's public key (SubjectPublicKeyInfo, as RFC 7469 pin-sha256); with cert-pinned, the certificate (DER). cmcp catalog generate and cmcp catalog pin compute it."
         },
         "rotation_mode": {
           "type": "string",
@@ -48,6 +48,16 @@
           ],
           "default": "key-pinned",
           "description": "How tls_fingerprint survives certificate renewal. key-pinned matches the public key, so a renewal with the same key still verifies. cert-pinned matches the certificate, so any renewal is an identity mismatch until the catalog is updated. See docs/spec/tool-identity.md."
+        },
+        "next_tls_fingerprints": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^SHA256:[A-Za-z0-9+/=]{43,44}$"
+          },
+          "description": "Backup pins, in the same form as tls_fingerprint, accepted as well: list the pin of the key a server will rotate to, so the rotation needs no catalog change when it happens. Must not repeat tls_fingerprint. See docs/spec/tool-identity.md."
         },
         "spiffe_id": {
           "type": [

@@ -159,7 +159,12 @@ def trust_test_cert(monkeypatch, tls_material):
     monkeypatch.setattr(tls_pinning, "default_ssl_context", _trusting_context)
 
 
-def _make_proxy(server_url: str, fingerprint: str):
+def _make_proxy(
+    server_url: str,
+    fingerprint: str,
+    rotation_mode: str = "key-pinned",
+    next_fingerprints: tuple[str, ...] = (),
+):
     from cmcp_runtime.mcp.proxy import CMCPProxy
 
     entry = CatalogEntry(
@@ -170,7 +175,8 @@ def _make_proxy(server_url: str, fingerprint: str):
             tls_fingerprint=fingerprint,
             spiffe_id=None,
             transport="http-sse",
-            rotation_mode="key-pinned",
+            rotation_mode=rotation_mode,
+            next_tls_fingerprints=next_fingerprints,
         ),
         approved_definition=ApprovedDefinition(
             description="echo", input_schema={"type": "object"}, output_schema=None
@@ -329,7 +335,7 @@ async def test_pinned_stream_raises_on_fingerprint_mismatch():
     mock_inner = MagicMock(spec=httpcore.AsyncNetworkStream)
     mock_inner.start_tls = AsyncMock(return_value=mock_tls_stream)
 
-    stream = tls_pinning._PinnedStream(mock_inner, wrong_pin)
+    stream = tls_pinning._PinnedStream(mock_inner, (wrong_pin,), "cert-pinned")
     with pytest.raises(tls_pinning.TLSPinMismatchError) as exc_info:
         await stream.start_tls(ssl_context=MagicMock(), server_hostname="localhost")
 
@@ -357,7 +363,7 @@ async def test_pinned_stream_passes_when_fingerprint_matches():
     mock_inner = MagicMock(spec=httpcore.AsyncNetworkStream)
     mock_inner.start_tls = AsyncMock(return_value=mock_tls_stream)
 
-    stream = tls_pinning._PinnedStream(mock_inner, correct_pin)
+    stream = tls_pinning._PinnedStream(mock_inner, (correct_pin,), "cert-pinned")
     result = await stream.start_tls(ssl_context=MagicMock(), server_hostname="localhost")
 
     assert result is mock_tls_stream
